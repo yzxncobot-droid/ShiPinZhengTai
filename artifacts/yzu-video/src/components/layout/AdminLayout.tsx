@@ -18,7 +18,7 @@ import {
   ArrowUpFromLine, TrendingUp, Star, BarChart3, FileBarChart, Bell,
   Settings, ShieldCheck, Server, Upload, LogOut, Home, ChevronLeft,
   ChevronRight, Menu, PlaySquare, Search, User as UserIcon, X, Gift,
-  CheckCircle2, Wrench, Award, QrCode, Send, Zap,
+  CheckCircle2, Wrench, Award, QrCode, Send, Zap, Webhook,
 } from "lucide-react";
 
 // ── Navigation Config ──────────────────────────────────────────────────────────
@@ -98,6 +98,7 @@ const useNavGroups = (pendingPayments: number = 0, unreadNotifs: number = 0): Na
       { label: "Pengaturan", href: "/admin/settings", icon: Settings },
       { label: "Telegram Storage", href: "/admin/telegram-sources", icon: Send },
       { label: "Telegram Import", href: "/admin/telegram-import", icon: Send },
+      { label: "Telegram Integration", href: "/admin/telegram-integration", icon: Webhook },
       { label: "AutoUP", href: "/admin/autoup", icon: Zap },
       { label: "Maintenance", href: "/admin/maintenance", icon: Wrench },
       { label: "Audit Log", href: "/admin/audit-logs", icon: ShieldCheck },
@@ -129,6 +130,10 @@ const PATH_LABELS: Record<string, string> = {
   "/admin/redeem": "Code Redeem",
   "/admin/verifications": "Verifikasi Creator",
   "/admin/settings": "Pengaturan",
+  "/admin/telegram-sources": "Telegram Storage",
+  "/admin/telegram-import": "Telegram Import",
+  "/admin/telegram-integration": "Telegram Integration & MTProto",
+  "/owner/telegram-integration": "Telegram Integration & MTProto",
   "/admin/autoup": "AutoUP",
   "/admin/maintenance": "Maintenance Mode",
   "/admin/audit-logs": "Audit Log",

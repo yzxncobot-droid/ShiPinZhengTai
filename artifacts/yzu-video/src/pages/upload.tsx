@@ -19,7 +19,7 @@ import {
 import { Switch } from "@/components/ui/switch";
 import {
   Loader2, UploadCloud, Video as VideoIcon, Image as ImageIcon,
-  Link as LinkIcon, CheckCircle2, Globe, Sparkles, Package, ShieldAlert,
+  Link as LinkIcon, CheckCircle2, Globe, Sparkles, Package, ShieldAlert, Rocket,
 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/lib/auth";
@@ -671,7 +671,7 @@ export default function CreatorUploadPage() {
               disabled={isSubmitting || isUploadingVideo || isUploadingThumb}
               className="w-full h-12 rounded-full font-extrabold bg-gradient-to-r from-purple-500 to-pink-500 hover:from-purple-600 hover:to-pink-600 text-white shadow-lg shadow-purple-500/30 gap-2"
             >
-              {isSubmitting ? <><Loader2 className="h-4 w-4 animate-spin" /> Mempublikasi...</> : "🚀 Publikasikan Video"}
+              {isSubmitting ? <><Loader2 className="h-4 w-4 animate-spin" /> Mempublikasi...</> : <><Rocket className="h-4 w-4" /> Publikasikan Video</>}
             </Button>
           </form>
         </Form>

@@ -110,7 +110,7 @@ function MediaContent({ fileUrl, fileName, messageType }: { fileUrl: string; fil
     );
   }
   if (messageType === "video") {
-    return <video src={fileUrl} controls className="max-w-[280px] rounded-xl border border-slate-100" />;
+    return <video src={fileUrl} controls playsInline preload="metadata" className="max-w-[280px] rounded-xl border border-slate-100" />;
   }
   if (messageType === "voice") {
     return <audio src={fileUrl} controls className="w-full max-w-[240px]" />;

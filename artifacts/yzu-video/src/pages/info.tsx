@@ -1,8 +1,11 @@
 import { AppLayout } from "@/components/layout/AppLayout";
 import { useQuery } from "@tanstack/react-query";
 import { adminFetch } from "@/lib/admin-api";
-import { Megaphone, Wallet, Sparkles, HelpCircle, ChevronRight, CheckCircle2, ShieldCheck, Flame } from "lucide-react";
+import { Megaphone, Wallet, Sparkles, ChevronRight, Pin } from "lucide-react";
 import { Link } from "wouter";
+import { WordRevealTitle } from "@/components/motion/WordRevealTitle";
+import { MotionCard } from "@/components/motion/MotionCard";
+import { Skeleton } from "@/components/ui/skeleton";
 
 interface Announcement {
   id: string;
@@ -29,7 +32,12 @@ export default function InfoPage() {
             <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/20 backdrop-blur-md text-xs font-bold mb-2">
               <Sparkles className="h-3.5 w-3.5" /> Informasi Terkini
             </span>
-            <h1 className="text-2xl font-black">Pusat Informasi Yzu视频</h1>
+            <WordRevealTitle
+              as="h1"
+              text="Pusat Informasi Yzu视频"
+              immediate
+              className="text-2xl font-black"
+            />
             <p className="text-xs text-white/80 mt-1 max-w-sm">
               Temukan update pengumuman resmi, cara top up, dan panduan fitur terbaru platform.
             </p>
@@ -39,16 +47,21 @@ export default function InfoPage() {
         {/* ── Section 1: Pengumuman Resmi ── */}
         <section className="space-y-3">
           <div className="flex items-center justify-between">
-            <h2 className="text-base font-black text-slate-800 flex items-center gap-2">
-              <Megaphone className="h-4.5 w-4.5 text-purple-600" /> Pengumuman
-            </h2>
+            <div className="flex items-center gap-2">
+              <Megaphone className="h-4.5 w-4.5 text-purple-600 shrink-0" />
+              <WordRevealTitle as="h2" text="Pengumuman" className="text-base font-black text-slate-800" />
+            </div>
             <span className="text-xs font-bold text-purple-600">Terbaru</span>
           </div>
 
           {isLoading ? (
             <div className="space-y-3">
               {[1, 2].map((i) => (
-                <div key={i} className="h-24 bg-white rounded-2xl border border-purple-100 animate-pulse" />
+                <div key={i} className="bg-white rounded-2xl p-4 border border-purple-100 space-y-2">
+                  <Skeleton className="h-4 w-1/3" />
+                  <Skeleton className="h-3 w-full" />
+                  <Skeleton className="h-3 w-2/3" />
+                </div>
               ))}
             </div>
           ) : announcements.length === 0 ? (
@@ -57,24 +70,23 @@ export default function InfoPage() {
             </div>
           ) : (
             <div className="space-y-3">
-              {announcements.map((ann) => (
-                <div
-                  key={ann.id}
-                  className="bg-white rounded-2xl p-4 border border-purple-100/80 shadow-sm hover:shadow-md transition-shadow"
-                >
-                  {ann.isPinned && (
-                    <span className="inline-block px-2 py-0.5 rounded-full bg-purple-100 text-purple-700 text-[10px] font-extrabold mb-1.5">
-                      📌 PENTING
-                    </span>
-                  )}
-                  <h3 className="font-bold text-sm text-slate-800">{ann.title}</h3>
-                  <p className="text-xs text-slate-500 mt-1 line-clamp-3 leading-relaxed whitespace-pre-line">
-                    {ann.content}
-                  </p>
-                  <p className="text-[10px] text-slate-400 font-medium mt-2">
-                    {new Date(ann.createdAt).toLocaleDateString("id-ID", { dateStyle: "medium" })}
-                  </p>
-                </div>
+              {announcements.map((ann, idx) => (
+                <MotionCard key={ann.id} index={idx} hoverLift={-2} hoverScale={1.01}>
+                  <div className="bg-white rounded-2xl p-4 border border-purple-100/80 shadow-sm hover:shadow-md transition-shadow">
+                    {ann.isPinned && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-purple-100 text-purple-700 text-[10px] font-extrabold mb-1.5">
+                        <Pin className="h-3 w-3" /> PENTING
+                      </span>
+                    )}
+                    <h3 className="font-bold text-sm text-slate-800">{ann.title}</h3>
+                    <p className="text-xs text-slate-500 mt-1 line-clamp-3 leading-relaxed whitespace-pre-line">
+                      {ann.content}
+                    </p>
+                    <p className="text-[10px] text-slate-400 font-medium mt-2">
+                      {new Date(ann.createdAt).toLocaleDateString("id-ID", { dateStyle: "medium" })}
+                    </p>
+                  </div>
+                </MotionCard>
               ))}
             </div>
           )}
@@ -82,9 +94,10 @@ export default function InfoPage() {
 
         {/* ── Section 2: Panduan Top Up QRIS ── */}
         <section className="space-y-3">
-          <h2 className="text-base font-black text-slate-800 flex items-center gap-2">
-            <Wallet className="h-4.5 w-4.5 text-purple-600" /> Informasi Top Up
-          </h2>
+          <div className="flex items-center gap-2">
+            <Wallet className="h-4.5 w-4.5 text-purple-600 shrink-0" />
+            <WordRevealTitle as="h2" text="Informasi Top Up" className="text-base font-black text-slate-800" />
+          </div>
           <div className="bg-white rounded-3xl p-5 border border-purple-100/80 shadow-sm space-y-3">
             <div className="flex items-start gap-3">
               <div className="h-8 w-8 rounded-full bg-purple-100 text-purple-700 font-black flex items-center justify-center shrink-0 text-sm">
@@ -132,9 +145,10 @@ export default function InfoPage() {
 
         {/* ── Section 3: Fitur & Video Baru ── */}
         <section className="space-y-3">
-          <h2 className="text-base font-black text-slate-800 flex items-center gap-2">
-            <Sparkles className="h-4.5 w-4.5 text-purple-600" /> Video & Konten Baru
-          </h2>
+          <div className="flex items-center gap-2">
+            <Sparkles className="h-4.5 w-4.5 text-purple-600 shrink-0" />
+            <WordRevealTitle as="h2" text="Video & Konten Baru" className="text-base font-black text-slate-800" />
+          </div>
           <div className="bg-gradient-to-br from-violet-50 to-purple-50 rounded-3xl p-5 border border-purple-100 space-y-2">
             <h3 className="font-extrabold text-xs text-purple-900">Koleksi Video Eksklusif di Shop</h3>
             <p className="text-[11px] text-purple-700/80 leading-relaxed">

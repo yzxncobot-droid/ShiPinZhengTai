@@ -69,17 +69,24 @@ export default function AdminVideos() {
   const [destinationFilter, setDestinationFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState("all");
   const [page, setPage] = useState(1);
-  const [selected, setSelected] = useState<number[]>([]);
+  const [selected, setSelected] = useState<string[]>([]);
   const [editVideo, setEditVideo] = useState<any>(null);
-  const [deleteId, setDeleteId] = useState<number | null>(null);
+  const [deleteId, setDeleteId] = useState<string | null>(null);
   const [bulkAction, setBulkAction] = useState("");
 
   const { data, isLoading, refetch } = useQuery({
     queryKey: ["admin-videos", search, visibilityFilter, destinationFilter, statusFilter, page],
-    queryFn: () =>
-      adminFetch(
-        `/videos?search=${search}&${visibilityFilter !== "all" ? `type=${visibilityFilter}` : ""}${destinationFilter !== "all" ? `&displayOn=${destinationFilter}` : ""}&page=${page}&limit=15&includeHidden=true${isOwner ? "" : `&creatorId=${user?.id}`}`,
-      ),
+    queryFn: () => {
+      const params = new URLSearchParams();
+      if (search.trim()) params.set("search", search.trim());
+      if (visibilityFilter !== "all") params.set("visibility", visibilityFilter);
+      if (destinationFilter !== "all") params.set("displayOn", destinationFilter);
+      if (statusFilter !== "all") params.set("status", statusFilter);
+      params.set("page", String(page));
+      params.set("limit", "15");
+      if (!isOwner && user?.id) params.set("creatorId", String(user.id));
+      return adminFetch(`/videos?${params.toString()}`);
+    },
     placeholderData: (prev) => prev,
   });
 
@@ -89,13 +96,13 @@ export default function AdminVideos() {
   });
 
   const deleteMut = useMutation({
-    mutationFn: (id: number) => adminFetch(`/videos/${id}`, { method: "DELETE" }),
+    mutationFn: (id: string) => adminFetch(`/videos/${id}`, { method: "DELETE" }),
     onSuccess: () => { qc.invalidateQueries({ queryKey: ["admin-videos"] }); toast({ title: "Video dihapus" }); setDeleteId(null); },
     onError: (e: any) => toast({ title: "Gagal", description: e.message, variant: "destructive" }),
   });
 
   const updateMut = useMutation({
-    mutationFn: ({ id, data }: { id: number; data: any }) =>
+    mutationFn: ({ id, data }: { id: string; data: any }) =>
       adminFetch(`/videos/${id}`, { method: "PATCH", body: JSON.stringify(data) }),
     onSuccess: () => { qc.invalidateQueries({ queryKey: ["admin-videos"] }); toast({ title: "Video diperbarui" }); setEditVideo(null); },
     onError: (e: any) => toast({ title: "Gagal", description: e.message, variant: "destructive" }),
@@ -105,7 +112,7 @@ export default function AdminVideos() {
   const total = (data as any)?.total ?? 0;
   const totalPages = Math.ceil(total / 15);
 
-  const toggleSelect = (id: number) =>
+  const toggleSelect = (id: string) =>
     setSelected((p) => p.includes(id) ? p.filter((x) => x !== id) : [...p, id]);
   const selectAll = () =>
     setSelected(selected.length === videos.length ? [] : videos.map((v: any) => v.id));
@@ -123,7 +130,7 @@ export default function AdminVideos() {
     toast({ title: `${selected.length} video ${action === "delete" ? "dihapus" : "diperbarui"}` });
   };
 
-  const quickStatus = (id: number, status: string) => updateMut.mutate({ id, data: { status } });
+  const quickStatus = (id: string, status: string) => updateMut.mutate({ id, data: { status } });
 
   return (
     <ProtectedRoute allowedRoles={["admin", "owner"]}>
@@ -163,7 +170,7 @@ export default function AdminVideos() {
               <SelectTrigger className="w-40"><SelectValue placeholder="Visibilitas" /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">Semua Tipe</SelectItem>
-                <SelectItem value="free">Gratis</SelectItem>
+                <SelectItem value="public">Gratis</SelectItem>
                 <SelectItem value="premium">Premium</SelectItem>
                 <SelectItem value="hidden_bundle">Bundle</SelectItem>
               </SelectContent>
@@ -225,13 +232,13 @@ export default function AdminVideos() {
                   {isLoading
                     ? Array(8).fill(0).map((_, i) => (
                       <tr key={i}>
-                        <td colSpan={8} className="p-3"><Skeleton className="h-10 w-full" /></td>
+                        <td colSpan={9} className="p-3"><Skeleton className="h-10 w-full" /></td>
                       </tr>
                     ))
                     : videos.length === 0
                     ? (
                       <tr>
-                        <td colSpan={8} className="py-16 text-center text-muted-foreground">
+                        <td colSpan={9} className="py-16 text-center text-muted-foreground">
                           <Video className="h-10 w-10 mx-auto mb-2 opacity-20" />
                           <p>Tidak ada video ditemukan</p>
                         </td>
@@ -415,12 +422,12 @@ export default function AdminVideos() {
                 <div>
                   <label className="text-sm font-medium">Kategori</label>
                   <Select
-                    value={editVideo.categoryId ?? ""}
-                    onValueChange={(v) => setEditVideo((p: any) => ({ ...p, categoryId: v || null }))}
+                    value={editVideo.categoryId || "__none__"}
+                    onValueChange={(v) => setEditVideo((p: any) => ({ ...p, categoryId: v === "__none__" ? null : v }))}
                   >
                     <SelectTrigger className="mt-1"><SelectValue placeholder="Pilih kategori" /></SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="">Tanpa Kategori</SelectItem>
+                      <SelectItem value="__none__">Tanpa Kategori</SelectItem>
                       {Array.isArray(categories) && categories.map((c: any) => (
                         <SelectItem key={c.id} value={String(c.id)}>{c.name}</SelectItem>
                       ))}

@@ -5,6 +5,7 @@
 
 import { AnimatePresence, motion } from "framer-motion";
 import { useEffect } from "react";
+import { Sparkles } from "lucide-react";
 
 interface LevelUpModalProps {
   open: boolean;
@@ -64,9 +65,11 @@ export function LevelUpModal({ open, oldLevel, newLevel, expGained, reward, onCl
                 initial={{ scale: 0, rotate: -180 }}
                 animate={{ scale: 1, rotate: 0 }}
                 transition={{ delay: 0.2, type: "spring", stiffness: 200 }}
-                className="text-5xl mb-2"
+                className="mb-3 flex justify-center"
               >
-                ✨
+                <div className="h-14 w-14 rounded-2xl bg-gradient-to-br from-purple-100 to-pink-100 flex items-center justify-center shadow-sm">
+                  <Sparkles className="h-7 w-7 text-purple-600" />
+                </div>
               </motion.div>
 
               <h2 className="text-2xl font-extrabold bg-gradient-to-r from-purple-600 to-pink-600 bg-clip-text text-transparent mb-1">

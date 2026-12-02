@@ -63,17 +63,26 @@ export function isLocalBotApiConfigured(): boolean {
  */
 export async function checkLocalBotApiHealth(): Promise<boolean> {
   if (!isLocalBotApiConfigured()) return false;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 2_000);
   try {
     // Direct call to the configured local server — no fallback to api.telegram.org.
-    const res = await fetch(`${TELEGRAM_API_BASE}/bot${BOT_TOKEN}/getMe`);
+    const res = await fetch(`${TELEGRAM_API_BASE}/bot${BOT_TOKEN}/getMe`, {
+      signal: controller.signal,
+    });
     const data = await res.json() as { ok?: boolean };
-    return data.ok === true;
+    const healthy = data.ok === true;
+    usingFallback = !healthy;
+    return healthy;
   } catch (err) {
+    usingFallback = true;
     logger.warn(
       { err: err instanceof Error ? err.message : String(err) },
       "[TELEGRAM] Local Bot API Server health check failed",
     );
     return false;
+  } finally {
+    clearTimeout(timeout);
   }
 }
 
@@ -82,14 +91,23 @@ export async function checkLocalBotApiHealth(): Promise<boolean> {
 // callers (e.g. shouldUseMtProto) can use it without making the function async.
 // Refreshed on startup and periodically by the API server.
 let cachedLocalBotApiHealthy: boolean | null = null;
+let refreshHealthPromise: Promise<boolean> | null = null;
 
 /**
  * Perform a fresh health check and cache the result.
  * Call this on startup and periodically to keep the cached value current.
  */
 export async function refreshLocalBotApiHealth(): Promise<boolean> {
-  cachedLocalBotApiHealthy = await checkLocalBotApiHealth();
-  return cachedLocalBotApiHealthy;
+  if (refreshHealthPromise) return refreshHealthPromise;
+  refreshHealthPromise = checkLocalBotApiHealth()
+    .then((healthy) => {
+      cachedLocalBotApiHealthy = healthy;
+      return healthy;
+    })
+    .finally(() => {
+      refreshHealthPromise = null;
+    });
+  return refreshHealthPromise;
 }
 
 /**
@@ -248,9 +266,10 @@ export interface ConnectionTestResult {
 }
 
 /** Sanitize an error message — never expose tokens, hashes, or secrets. */
-function sanitizeError(message: string): string {
+export function sanitizeError(message: string): string {
   return message
     .replace(/bot\d+:[\w-]+/gi, "***") // bot tokens
+    .replace(/postgres(?:ql)?:\/\/[^\s]+/gi, "***") // database URLs
     .replace(/[A-Za-z0-9_-]{30,}/g, "***") // long secrets
     .substring(0, 500);
 }
@@ -349,7 +368,13 @@ export async function setWebhook(url: string, secretToken?: string): Promise<boo
   return botApiCall<boolean>("setWebhook", {
     url,
     ...(secretToken ? { secret_token: secretToken } : {}),
-    allowed_updates: ["message", "channel_post", "edited_message", "edited_channel_post"],
+    allowed_updates: [
+      "message",
+      "channel_post",
+      "edited_message",
+      "edited_channel_post",
+      "callback_query",
+    ],
   });
 }
 
@@ -367,15 +392,39 @@ export async function getWebhookInfo(): Promise<WebhookInfo> {
   };
 }
 
-export async function deleteWebhook(): Promise<boolean> {
-  return botApiCall<boolean>("deleteWebhook", { drop_pending_updates: true });
+export async function deleteWebhook(dropPendingUpdates = true): Promise<boolean> {
+  return botApiCall<boolean>("deleteWebhook", { drop_pending_updates: dropPendingUpdates });
 }
 
-// ── Send message (bot reply to users) ────────────────────────────────────────
+export async function getUpdates(params?: {
+  offset?: number;
+  limit?: number;
+  timeout?: number;
+  allowedUpdates?: string[];
+}): Promise<any[]> {
+  const timeoutSec = params?.timeout ?? 25;
+  return botApiCall<any[]>(
+    "getUpdates",
+    {
+      ...(params?.offset !== undefined ? { offset: params.offset } : {}),
+      limit: params?.limit ?? 50,
+      timeout: timeoutSec,
+      allowed_updates: params?.allowedUpdates ?? [
+        "message",
+        "channel_post",
+        "edited_message",
+        "edited_channel_post",
+        "callback_query",
+      ],
+    },
+    { timeoutMs: (timeoutSec + 10) * 1000 },
+  );
+}
+
+// ── Send & interactive Bot API helpers ──────────────────────────────────────
 
 /**
- * Send a text message to a chat. Used by the webhook handler to reply to
- * users who send/forward videos to the bot. Never logs the bot token.
+ * Send a text message to a chat. Never logs the bot token.
  */
 export async function sendMessage(
   chatId: string | number,
@@ -391,8 +440,65 @@ export async function sendMessage(
     return true;
   } catch (err) {
     logger.warn(
-      { err: err instanceof Error ? err.message : String(err), chatId },
+      { err: sanitizeError(err instanceof Error ? err.message : String(err)), chatId },
       "[TELEGRAM] sendMessage failed",
+    );
+    return false;
+  }
+}
+
+export async function editMessageText(
+  chatId: string | number,
+  messageId: number,
+  text: string,
+  params?: Record<string, any>,
+): Promise<boolean> {
+  try {
+    await botApiCall("editMessageText", {
+      chat_id: chatId,
+      message_id: messageId,
+      text,
+      ...params,
+    });
+    return true;
+  } catch (err) {
+    logger.warn(
+      { err: sanitizeError(err instanceof Error ? err.message : String(err)), chatId, messageId },
+      "[TELEGRAM] editMessageText failed",
+    );
+    return false;
+  }
+}
+
+export async function answerCallbackQuery(
+  callbackQueryId: string,
+  options?: { text?: string; showAlert?: boolean },
+): Promise<boolean> {
+  try {
+    await botApiCall("answerCallbackQuery", {
+      callback_query_id: callbackQueryId,
+      ...(options?.text ? { text: options.text } : {}),
+      ...(options?.showAlert !== undefined ? { show_alert: options.showAlert } : {}),
+    });
+    return true;
+  } catch (err) {
+    logger.warn(
+      { err: sanitizeError(err instanceof Error ? err.message : String(err)) },
+      "[TELEGRAM] answerCallbackQuery failed",
+    );
+    return false;
+  }
+}
+
+export async function setMyCommands(
+  commands: Array<{ command: string; description: string }>,
+): Promise<boolean> {
+  try {
+    return await botApiCall<boolean>("setMyCommands", { commands });
+  } catch (err) {
+    logger.warn(
+      { err: sanitizeError(err instanceof Error ? err.message : String(err)) },
+      "[TELEGRAM] setMyCommands failed",
     );
     return false;
   }

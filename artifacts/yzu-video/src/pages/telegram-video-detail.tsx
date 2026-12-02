@@ -1,164 +1,163 @@
 /**
  * Telegram Video Detail & Player page.
  *
- * Shows a single Telegram video with a native HTML5 <video> player that
- * streams from /api/telegram-videos/:id/stream. The browser automatically
- * sends Range requests for seeking — the backend handles 206 Partial Content.
- *
- * If the video is premium and the user lacks access, a lock screen is shown.
+ * Uses SmartVideoPlayer with signed playback tickets so HTTP Range seeking
+ * and resume work cleanly without stuck loading overlays.
  */
 import { useCallback, useEffect, useState, useRef } from "react";
-import { useRoute, useLocation, Link } from "wouter";
+import { useRoute, Link } from "wouter";
 import {
-  ArrowLeft, Film, Lock, HardDrive, Clock, Loader2, AlertCircle, Star,
+  ArrowLeft, Film, Lock, HardDrive, Clock, AlertCircle, Star,
 } from "lucide-react";
 import { AppLayout } from "@/components/layout/AppLayout";
+import { SmartVideoPlayer } from "@/components/video/VideoPlayer";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { Skeleton } from "@/components/ui/skeleton";
+import { WordRevealTitle } from "@/components/motion/WordRevealTitle";
 import { tgApi, formatFileSize, formatDuration, type TelegramVideo } from "@/lib/telegram-api";
-import { probeStreamError } from "@/lib/probe-stream-error";
-import { describeVideoPlaybackError } from "@/lib/video-playback-error";
 import { useAuth } from "@/lib/auth";
 
 export default function TelegramVideoDetailPage() {
   const [, params] = useRoute("/telegram-videos/:id");
   const id = params?.id ?? "";
   const { user } = useAuth();
-  const [, setLocation] = useLocation();
 
   const [video, setVideo] = useState<TelegramVideo | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const videoRef = useRef<HTMLVideoElement>(null);
-  // Playback ticket flow — the native <video> element cannot send the
-  // Authorization header, so playback authenticates via ?ticket=.
+
   const [streamSrc, setStreamSrc] = useState<string | null>(null);
   const [streamLoading, setStreamLoading] = useState(true);
   const [streamError, setStreamError] = useState<string | null>(null);
-  const ticketRetriesRef = useRef(0);
+  const [resumePos, setResumePos] = useState(0);
   const ticketRequestId = useRef(0);
-  // Metadata-load timeout: if the <video> never receives even metadata within
-  // this window, the stream is stalled (not merely slow) — probe the endpoint
-  // for the real error and surface it instead of an infinite native spinner.
-  const metadataTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const METADATA_TIMEOUT_MS = 25000;
+  const autoRetryCountRef = useRef(0);
+
+  const inlineStreamHandledRef = useRef(false);
 
   useEffect(() => {
     if (!id) return;
+    ticketRequestId.current += 1;
+    autoRetryCountRef.current = 0;
+    inlineStreamHandledRef.current = false;
     setLoading(true);
+    setError(null);
+    setVideo(null);
+    setStreamSrc(null);
+    setStreamError(null);
+    setStreamLoading(true);
+    setResumePos(0);
     tgApi.getVideo(id)
-      .then((v) => { setVideo(v); setError(null); })
-      .catch((err) => setError(err.message || "Failed to load video"))
+      .then((v) => {
+        setVideo(v);
+        setError(null);
+        if (v.hasAccess !== false && v.streamUrl) {
+          inlineStreamHandledRef.current = true;
+          setStreamSrc(v.streamUrl);
+          setStreamLoading(false);
+        }
+      })
+      .catch((err) => {
+        setError(err.message || "Failed to load video");
+        setStreamLoading(false);
+      })
       .finally(() => setLoading(false));
   }, [id]);
 
-  // True once the user is known, the video is loaded, and access is confirmed
-  // (the premium-locked / not-logged-in early returns below already handle
-  // the cases where this stays false).
-  const canStream = !!video && !!user && !(video.isPremium && video.hasAccess === false);
+  const canStream = !!video && video.hasAccess !== false;
   const thumbnailSrc = video?.thumbnailUrl ||
     (video?.hasThumbnail ? tgApi.thumbnailUrl(video.id) : undefined);
 
-  const loadStreamTicket = useCallback(async (resumeAt?: number) => {
-    if (!id) return;
+  const loadStreamTicket = useCallback(async (resumeAt?: number, refreshMetadata = false) => {
+    if (!id) return false;
     const requestId = ++ticketRequestId.current;
     setStreamLoading(true);
     setStreamError(null);
     setStreamSrc(null);
+    if (resumeAt && resumeAt > 0) setResumePos(resumeAt);
     try {
+      if (refreshMetadata) {
+        const freshVideo = await tgApi.getVideo(id);
+        if (requestId !== ticketRequestId.current) return false;
+        setVideo(freshVideo);
+        if (freshVideo.hasAccess === false) {
+          setStreamError("Akun ini tidak memiliki akses untuk memutar video.");
+          return false;
+        }
+      }
       const { ticket } = await tgApi.createStreamTicket(id);
       if (typeof ticket !== "string" || !ticket) {
         throw new Error("Invalid playback ticket");
       }
       const url = tgApi.streamUrl(id, ticket);
-      // "#t=" media fragment resumes at resumeAt after a ticket refresh.
       if (requestId === ticketRequestId.current) {
-        setStreamSrc(resumeAt && resumeAt > 0 ? `${url}#t=${resumeAt}` : url);
+        setStreamSrc(url);
       }
-    } catch {
+      return true;
+    } catch (err: unknown) {
       if (requestId === ticketRequestId.current) {
-        setStreamError("Tidak dapat menyiapkan akses pemutaran. Muat ulang halaman dan masuk kembali jika diminta.");
+        const msg = err instanceof Error ? err.message : "";
+        if (/401|auth|login/i.test(msg)) {
+          setStreamError("Sesi login tidak berlaku. Silakan masuk kembali untuk memutar video.");
+        } else if (/403|premium|access/i.test(msg)) {
+          setStreamError("Akun ini tidak memiliki akses untuk memutar video.");
+        } else if (/404|not found|tidak ditemukan/i.test(msg)) {
+          setStreamError("Video Telegram tidak ditemukan atau sumbernya tidak aktif.");
+        } else {
+          setStreamError("Tidak dapat menyiapkan akses pemutaran. Coba lagi sebentar.");
+        }
       }
+      return false;
     } finally {
       if (requestId === ticketRequestId.current) setStreamLoading(false);
     }
   }, [id]);
 
-  useEffect(() => {
-    if (!canStream) return;
-    ticketRetriesRef.current = 0;
-    loadStreamTicket();
-  }, [canStream, loadStreamTicket]);
-
-  const handleVideoError = async () => {
-    const el = videoRef.current;
-    const code = el?.error?.code;
-    if (metadataTimeoutRef.current) {
-      clearTimeout(metadataTimeoutRef.current);
-      metadataTimeoutRef.current = null;
-    }
-
-    // Surface HTTP errors immediately instead of repeatedly issuing new
-    // tickets for a stream the server has already rejected.
-    if (streamSrc) {
-      const probed = await probeStreamError(streamSrc);
-      if (probed) {
-        setStreamError(probed);
-        return;
+  const inspectTelegramSource = useCallback(async (): Promise<string | null> => {
+    if (!id) return null;
+    try {
+      const fresh = await tgApi.getVideo(id);
+      setVideo(fresh);
+      if (fresh.hasAccess === false) {
+        return "Akun ini tidak memiliki akses untuk memutar video.";
       }
+      if (fresh.status === "error" || fresh.status === "unavailable") {
+        return "File video Telegram sedang tidak tersedia di server.";
+      }
+      return null;
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "";
+      if (/404|not found/i.test(msg)) {
+        return "Video Telegram tidak ditemukan atau sumbernya telah dinonaktifkan.";
+      }
+      return null;
     }
+  }, [id]);
 
-    // A ticket does not expire. Only recover once from a transient media
-    // network error, resuming at the current playback position.
-    if (code === 2 && ticketRetriesRef.current < 1) {
-      ticketRetriesRef.current += 1;
-      void loadStreamTicket(el?.currentTime ?? 0);
+  useEffect(() => {
+    if (!canStream) {
+      setStreamLoading(false);
       return;
     }
-    setStreamError(describeVideoPlaybackError(code));
-  };
-
-  // Clear the metadata timeout as soon as the video has enough data to play.
-  const handleLoadedMetadata = () => {
-    if (metadataTimeoutRef.current) {
-      clearTimeout(metadataTimeoutRef.current);
-      metadataTimeoutRef.current = null;
+    if (inlineStreamHandledRef.current) {
+      inlineStreamHandledRef.current = false;
+      return;
     }
-  };
-
-  // Reset retry budget only after playback actually starts, not merely after
-  // metadata arrives; otherwise repeated failures can retry indefinitely.
-  const handleVideoPlaying = () => {
-    ticketRetriesRef.current = 0;
-  };
-
-  // Start a metadata-load watchdog whenever a new stream URL is set. If the
-  // video receives no data at all within the timeout, the stream is stalled —
-  // probe for the real error and show it instead of an infinite spinner.
-  useEffect(() => {
-    if (!streamSrc) return;
-    if (metadataTimeoutRef.current) clearTimeout(metadataTimeoutRef.current);
-    metadataTimeoutRef.current = setTimeout(async () => {
-      const el = videoRef.current;
-      // readyState 0 (HAVE_NOTHING) → no data arrived at all → stalled.
-      if (el && el.readyState === 0) {
-        const probed = await probeStreamError(streamSrc);
-        setStreamError(
-          probed ?? "Video lambat dimuat dari server. Periksa koneksi dan coba lagi.",
-        );
-      }
-    }, METADATA_TIMEOUT_MS);
-    return () => {
-      if (metadataTimeoutRef.current) clearTimeout(metadataTimeoutRef.current);
-    };
-  }, [streamSrc]);
+    void loadStreamTicket();
+  }, [canStream, loadStreamTicket]);
 
   if (loading) {
     return (
       <AppLayout>
-        <div className="flex justify-center py-20">
-          <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
+        <div className="container mx-auto px-4 py-4 max-w-4xl space-y-4">
+          <Skeleton className="h-8 w-24 rounded-lg" />
+          <Skeleton className="aspect-video w-full rounded-lg" />
+          <div className="space-y-2">
+            <Skeleton className="h-6 w-2/3" />
+            <Skeleton className="h-4 w-1/3" />
+          </div>
         </div>
       </AppLayout>
     );
@@ -179,45 +178,28 @@ export default function TelegramVideoDetailPage() {
     );
   }
 
-  // Premium lock screen.
-  if (video.isPremium && video.hasAccess === false) {
+  if (video.hasAccess === false) {
     return (
       <AppLayout>
         <div className="container mx-auto px-4 py-20 text-center max-w-sm">
           <Lock className="h-16 w-16 text-orange-500 mx-auto mb-4" />
-          <h1 className="text-lg font-bold mb-2">Premium Video</h1>
+          <h1 className="text-lg font-bold mb-2">
+            {video.isPremium ? "Premium Video" : "Akses Terbatas"}
+          </h1>
           <p className="text-muted-foreground mb-6">
-            Video ini memerlukan langganan aktif untuk ditonton.
+            Video ini memerlukan langganan aktif atau pembelian di Shop untuk ditonton.
           </p>
           {user ? (
-            <Link href="/topup">
+            <Link href="/shop">
               <Button>
-                <Star className="h-4 w-4 mr-1" /> Berlangganan
+                <Star className="h-4 w-4 mr-1" /> Lihat di Shop
               </Button>
             </Link>
           ) : (
             <Link href="/login">
-              <Button>Login untuk Berlangganan</Button>
+              <Button>Login untuk Membuka Akses</Button>
             </Link>
           )}
-        </div>
-      </AppLayout>
-    );
-  }
-
-  // Not authenticated — streaming requires auth.
-  if (!user) {
-    return (
-      <AppLayout>
-        <div className="container mx-auto px-4 py-20 text-center max-w-sm">
-          <Lock className="h-16 w-16 text-muted-foreground mx-auto mb-4" />
-          <h1 className="text-lg font-bold mb-2">Login Diperlukan</h1>
-          <p className="text-muted-foreground mb-6">
-            Login untuk menonton video Telegram.
-          </p>
-          <Link href="/login">
-            <Button>Login</Button>
-          </Link>
         </div>
       </AppLayout>
     );
@@ -226,74 +208,41 @@ export default function TelegramVideoDetailPage() {
   return (
     <AppLayout>
       <div className="container mx-auto px-4 py-4 max-w-4xl">
-        {/* Back */}
         <Link href="/telegram-videos">
           <Button variant="ghost" size="sm" className="mb-3">
             <ArrowLeft className="h-4 w-4 mr-1" /> Katalog
           </Button>
         </Link>
 
-        {/* Video Player — authenticates via the ?ticket= URL */}
-        <div className="bg-black rounded-lg overflow-hidden">
-          {streamError ? (
-            <div className="relative flex min-h-64 flex-col items-center justify-center gap-3 px-4 py-20 text-center">
-              {thumbnailSrc && (
-                <img
-                  src={thumbnailSrc}
-                  alt={video.title}
-                  className="absolute inset-0 h-full w-full object-contain opacity-35"
-                  onError={(event) => { event.currentTarget.style.display = "none"; }}
-                />
-              )}
-              <div className="relative z-10 flex flex-col items-center gap-3">
-                <AlertCircle className="h-10 w-10 text-red-500" />
-                <p className="text-sm font-semibold text-white">Video gagal diputar.</p>
-                <p className="text-xs text-white/80">{streamError}</p>
-                <Button
-                  size="sm" variant="secondary"
-                  disabled={streamLoading}
-                  onClick={() => {
-                    ticketRetriesRef.current = 0;
-                    void loadStreamTicket(videoRef.current?.currentTime ?? 0);
-                  }}
-                >
-                  {streamLoading ? "Memuat..." : "Coba Lagi"}
-                </Button>
-              </div>
-            </div>
-          ) : streamLoading || !streamSrc ? (
-            <div className="relative flex aspect-video items-center justify-center">
-              {thumbnailSrc && (
-                <img
-                  src={thumbnailSrc}
-                  alt={video.title}
-                  className="absolute inset-0 h-full w-full object-contain opacity-35"
-                  onError={(event) => { event.currentTarget.style.display = "none"; }}
-                />
-              )}
-              <Loader2 className="relative z-10 h-8 w-8 animate-spin text-white/80" />
-            </div>
-          ) : (
-            <video
-              ref={videoRef}
-              controls
-              playsInline
-              preload="metadata"
-              className="w-full max-h-[70vh]"
-              src={streamSrc}
-              poster={thumbnailSrc}
-              controlsList="nodownload"
-              onError={handleVideoError}
-              onLoadedMetadata={handleLoadedMetadata}
-              onPlaying={handleVideoPlaying}
-            />
-          )}
+        <div className="aspect-video bg-black rounded-lg overflow-hidden">
+          <SmartVideoPlayer
+            src={streamSrc}
+            poster={thumbnailSrc}
+            preload="auto"
+            resumeAt={resumePos}
+            controlsList="nodownload"
+            externalLoading={streamLoading}
+            externalError={streamError}
+            isHls={
+              video.mimeType === "application/vnd.apple.mpegurl" ||
+              video.mimeType === "application/x-mpegurl"
+            }
+            onInspectSource={inspectTelegramSource}
+            onTransientError={async (pos) => {
+              if (autoRetryCountRef.current >= 2) return false;
+              autoRetryCountRef.current += 1;
+              return await loadStreamTicket(pos, true);
+            }}
+            onManualRetry={(pos) => {
+              autoRetryCountRef.current = 0;
+              void loadStreamTicket(pos, true);
+            }}
+          />
         </div>
 
-        {/* Info */}
         <div className="mt-4 space-y-3">
           <div className="flex items-start justify-between gap-2">
-            <h1 className="text-lg font-bold flex-1">{video.title}</h1>
+            <WordRevealTitle as="h1" text={video.title} immediate className="text-lg font-bold flex-1" />
             {video.isPremium && (
               <Badge variant="default" className="gap-1 shrink-0">
                 <Lock className="h-3 w-3" /> Premium
@@ -307,7 +256,6 @@ export default function TelegramVideoDetailPage() {
             </Badge>
           )}
 
-          {/* Metadata */}
           <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-muted-foreground">
             {video.duration != null && (
               <span className="flex items-center gap-1">
@@ -327,7 +275,6 @@ export default function TelegramVideoDetailPage() {
             )}
           </div>
 
-          {/* Caption */}
           {video.caption && (
             <Card className="p-3">
               <p className="text-sm whitespace-pre-wrap">{video.caption}</p>

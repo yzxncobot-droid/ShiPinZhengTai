@@ -3,6 +3,7 @@ import { AppLayout } from "@/components/layout/AppLayout";
 import { useListVideos, getListVideosQueryKey } from "@workspace/api-client-react";
 import { Input } from "@/components/ui/input";
 import { VideoCard, VideoCardSkeleton } from "@/components/video/VideoCard";
+import { WordRevealTitle } from "@/components/motion/WordRevealTitle";
 import { useState, useEffect } from "react";
 import { Search as SearchIcon, Filter, PlaySquare } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -79,8 +80,8 @@ export default function SearchPage() {
                   <p>Try different keywords or remove filters.</p>
                 </div>
               ) : (
-                videos?.data.map((video: any) => (
-                  <VideoCard key={video.id} video={video} />
+                videos?.data.map((video: any, idx: number) => (
+                  <VideoCard key={video.id} video={video} index={idx} />
                 ))
               )}
             </div>
@@ -90,7 +91,7 @@ export default function SearchPage() {
             <div className="h-20 w-20 rounded-full bg-primary/10 flex items-center justify-center mb-6">
               <PlaySquare className="h-10 w-10 text-primary" />
             </div>
-            <h2 className="text-2xl font-heading font-bold mb-2">Search the Library</h2>
+            <WordRevealTitle as="h2" text="Search the Library" immediate className="text-2xl font-heading font-bold mb-2" />
             <p className="text-muted-foreground max-w-md mx-auto">
               Find your favorite videos, discover new content, and explore our massive collection.
             </p>

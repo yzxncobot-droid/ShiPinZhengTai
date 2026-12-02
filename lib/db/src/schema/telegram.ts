@@ -182,7 +182,51 @@ export const telegramImportLogsTable = pgTable(
   }),
 );
 
+// ── telegram_integration_state ────────────────────────────────────────────────
+// Persistent singleton configuration & health state for automatic Telegram
+// webhook management. Stores encrypted webhook secrets so they survive server
+// restarts and are never regenerated on normal boot.
+
+export const telegramIntegrationStateTable = pgTable("telegram_integration_state", {
+  id: text("id").primaryKey().default("default"),
+  encryptedWebhookSecret: text("encrypted_webhook_secret"),
+  webhookSecretFingerprint: text("webhook_secret_fingerprint"),
+  seededEnvSecretHash: text("seeded_env_secret_hash"),
+  webhookUrl: text("webhook_url"),
+  botUsername: text("bot_username"),
+  registeredAt: timestamp("registered_at"),
+  lastVerifiedAt: timestamp("last_verified_at"),
+  lastHealthCheckAt: timestamp("last_health_check_at"),
+  lastErrorMessage: text("last_error_message"),
+  lastErrorAt: timestamp("last_error_at"),
+  disconnected: boolean("disconnected").notNull().default(false),
+  updatedBy: uuid("updated_by"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  updatedAt: timestamp("updated_at").notNull().defaultNow(),
+});
+
+// ── telegram_webhook_updates ──────────────────────────────────────────────────
+// Atomic deduplication log by Telegram update_id so retried webhook deliveries
+// are never processed more than once across any update type.
+
+export const telegramWebhookUpdatesTable = pgTable(
+  "telegram_webhook_updates",
+  {
+    updateId: bigint("update_id", { mode: "number" }).primaryKey(),
+    updateType: text("update_type").notNull(),
+    chatId: text("chat_id"),
+    status: text("status").notNull().default("processed"),
+    processedAt: timestamp("processed_at").notNull().defaultNow(),
+  },
+  (t) => ({
+    processedAtIdx: index("telegram_webhook_updates_processed_idx").on(t.processedAt),
+  }),
+);
+
 export type TelegramSource = typeof telegramSourcesTable.$inferSelect;
 export type TelegramVideo = typeof telegramVideosTable.$inferSelect;
 export type TelegramSyncLog = typeof telegramSyncLogsTable.$inferSelect;
 export type TelegramImportLog = typeof telegramImportLogsTable.$inferSelect;
+export type TelegramIntegrationState = typeof telegramIntegrationStateTable.$inferSelect;
+export type TelegramWebhookUpdate = typeof telegramWebhookUpdatesTable.$inferSelect;
+

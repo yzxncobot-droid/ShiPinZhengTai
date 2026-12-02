@@ -20,7 +20,8 @@ import { getAutoUpStats } from "../lib/telegram/autoup";
 const router = Router();
 
 // All routes require authentication + admin/owner role.
-router.use(authenticate, requireRole("admin", "owner"));
+// Scoped to /admin/autoup so unrelated missing routes fall through to the JSON 404 handler.
+router.use("/admin/autoup", authenticate, requireRole("admin", "owner"));
 
 // ── GET /admin/autoup — list configs + stats ────────────────────────────────
 

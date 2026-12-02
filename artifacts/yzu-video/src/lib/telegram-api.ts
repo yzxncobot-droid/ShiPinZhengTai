@@ -39,8 +39,11 @@ export interface TelegramVideo {
   telegramDate: string | null;
   isPremium: boolean;
   price: number | null;
+  status?: string;
   sourceName?: string;
   hasAccess?: boolean;
+  streamTicket?: string | null;
+  streamUrl?: string | null;
 }
 
 export interface TelegramHealth {
@@ -247,6 +250,135 @@ export const tgApi = {
     `/api/telegram-videos/${videoId}/stream${ticket ? `?ticket=${encodeURIComponent(ticket)}` : ""}`,
   updateVideo: (id: string, body: { isPremium?: boolean; price?: number }) =>
     tgFetch<TelegramVideo>(`/admin/telegram/videos/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+};
+
+// ── Owner Telegram Integration & MTProto Cockpit API ─────────────────────────
+
+export interface TelegramIntegrationStatus {
+  botConnected: boolean;
+  botUsername: string | null;
+  configuredBotUsername: string | null;
+  usernameMismatch: boolean;
+  botTokenConfigured: boolean;
+  botTokenMasked: string | null;
+  mtprotoCredentialsConfigured: {
+    apiId: boolean;
+    apiHash: boolean;
+    note: string;
+  };
+  webhookUrl: string | null;
+  expectedWebhookUrl: string | null;
+  webhookUrlSource: string;
+  registrationStatus: "registered" | "not_registered" | "mismatch" | "error" | "disconnected" | "not_configured";
+  needsRecovery: boolean;
+  recoveryReason: string | null;
+  webhookSecretConfigured: boolean;
+  webhookSecretMasked: string | null;
+  webhookSecretSource: "database" | "env" | "not_generated";
+  encryptionAtRest: {
+    algorithm: string;
+    explicitKeyConfigured: boolean;
+  };
+  disconnected: boolean;
+  registeredAt: string | null;
+  lastVerifiedAt: string | null;
+  lastHealthCheckAt: string | null;
+  lastErrorMessage: string | null;
+  lastErrorAt: string | null;
+  telegramWebhookInfo: {
+    url: string;
+    pendingUpdateCount: number;
+    lastErrorDate: number | null;
+    lastErrorMessage: string | null;
+    maxConnections: number | null;
+    allowedUpdates: string[] | null;
+    hasCustomCertificate: boolean;
+  } | null;
+  deployment: {
+    environment: string;
+    platform: string;
+    isServerless: boolean;
+    persistentWorkersSupported: boolean;
+    publicHttpsEndpointConfigured: boolean;
+    publicEndpointReachable: boolean | null;
+    detectedPreviewUrl: string | null;
+    warnings: string[];
+    alternatives: string[];
+  };
+  mtproto?: {
+    enabled: boolean;
+    connected: boolean;
+    authenticated: boolean;
+    sessionManagedAutomatically: boolean;
+    authType: string;
+    apiIdConfigured: boolean;
+    apiHashConfigured: boolean;
+    encryptedSessionStorage: boolean;
+    sessionPersisted: boolean;
+    isolatedAutoscaleSession: boolean;
+    state: "disconnected" | "connecting" | "connected" | "error" | "skipped";
+    error: string | null;
+  };
+  polling?: {
+    enabled: boolean;
+    running: boolean;
+    lastError: string | null;
+  };
+}
+
+export const ownerTgApi = {
+  getStatus: () => tgFetch<TelegramIntegrationStatus>("/owner/telegram/integration/status"),
+  refreshStatus: () =>
+    tgFetch<{ ok: boolean; status: TelegramIntegrationStatus }>("/owner/telegram/integration/refresh", {
+      method: "POST",
+    }),
+  setupWebhook: (url?: string) =>
+    tgFetch<{
+      ok: boolean;
+      alreadyRegistered?: boolean;
+      webhookUrl?: string | null;
+      botUsername?: string | null;
+      warning?: string | null;
+      error?: string;
+      status?: TelegramIntegrationStatus;
+    }>("/owner/telegram/integration/setup-webhook", {
+      method: "POST",
+      body: JSON.stringify(url ? { url, force: true } : { force: true }),
+    }),
+  testConnection: () =>
+    tgFetch<{
+      ok: boolean;
+      checks: Record<string, { status: "ok" | "warning" | "error"; detail: string }>;
+      status: TelegramIntegrationStatus;
+    }>("/owner/telegram/integration/test", { method: "POST" }),
+  regenerateSecret: (url?: string) =>
+    tgFetch<{
+      ok: boolean;
+      reRegistered: boolean;
+      warning?: string | null;
+      status: TelegramIntegrationStatus;
+    }>("/owner/telegram/integration/regenerate-secret", {
+      method: "POST",
+      body: JSON.stringify(url ? { url } : {}),
+    }),
+  disconnect: () =>
+    tgFetch<{ ok: boolean; warning?: string; status: TelegramIntegrationStatus }>(
+      "/owner/telegram/integration/disconnect",
+      { method: "POST" },
+    ),
+  testMtProto: () =>
+    tgFetch<{
+      ok: boolean;
+      latencyMs: number;
+      botUsername: string | null;
+      status: TelegramIntegrationStatus["mtproto"];
+      error?: string;
+    }>("/owner/telegram/integration/mtproto/test", { method: "POST" }),
+  reconnectMtProto: () =>
+    tgFetch<{ ok: boolean; mtproto: TelegramIntegrationStatus["mtproto"] }>(
+      "/owner/telegram/integration/mtproto/reconnect",
+      { method: "POST" },
+    ),
 };
 
 export function formatFileSize(bytes: number | null | undefined): string {

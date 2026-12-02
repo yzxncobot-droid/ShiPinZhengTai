@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef, useCallback, type SyntheticEvent } from "react";
+import { useEffect, useState, useRef, useCallback } from "react";
 import { useLocation, useRoute } from "wouter";
 import { formatDistanceToNow } from "date-fns";
 import { useQueryClient } from "@tanstack/react-query";
@@ -9,13 +9,13 @@ import { useAuth } from "@/lib/auth";
 import { useToast } from "@/hooks/use-toast";
 import { AppLayout } from "@/components/layout/AppLayout";
 import { PremiumLockScreen } from "@/components/video/PremiumLockScreen";
+import { SmartVideoPlayer } from "@/components/video/VideoPlayer";
 import { Button } from "@/components/ui/button";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { Skeleton } from "@/components/ui/skeleton";
+import { WordRevealTitle } from "@/components/motion/WordRevealTitle";
 import { VideoCard } from "@/components/video/VideoCard";
 import { FunLogo } from "@/components/layout/AppLayout";
-import { tgApi } from "@/lib/telegram-api";
-import { probeStreamError } from "@/lib/probe-stream-error";
-import { describeVideoPlaybackError } from "@/lib/video-playback-error";
 import { getToken } from "@/lib/admin-api";
 
 export default function VideoDetailPage() {
@@ -27,7 +27,7 @@ export default function VideoDetailPage() {
   const queryClient = useQueryClient();
   const [, setLocation] = useLocation();
   
-  const { data: video, isLoading, error } = useGetVideo(id, { 
+  const { data: video, isLoading, error, refetch: refetchVideo } = useGetVideo(id, { 
     query: { enabled: !!id, queryKey: getGetVideoQueryKey(id) } 
   });
   
@@ -44,66 +44,64 @@ export default function VideoDetailPage() {
   const addComment = useAddComment();
 
   const [commentText, setCommentText] = useState("");
-  const [directVideoError, setDirectVideoError] = useState<string | null>(null);
-  const [directVideoLoading, setDirectVideoLoading] = useState(false);
-  const directVideoRef = useRef<HTMLVideoElement>(null);
-
-  // ── Telegram video streaming via short-lived playback ticket ──────────────
-  // When videoSourceType === "telegram", the videoUrl points to the Telegram
-  // stream endpoint which requires auth. The native <video> element cannot
-  // send the Authorization header, so use the existing signed ticket endpoint
-  // and place its ticket URL in the <video src>. Retry only transient network
-  // failures automatically; format/codec errors need a manual retry.
   const [tgStreamSrc, setTgStreamSrc] = useState<string | null>(null);
   const [tgStreamLoading, setTgStreamLoading] = useState(false);
   const [tgStreamError, setTgStreamError] = useState<string | null>(null);
-  const tgVideoRef = useRef<HTMLVideoElement>(null);
-  const tgTicketRetries = useRef(0);
+  const [resumePos, setResumePos] = useState(0);
+  const [directReloadNonce, setDirectReloadNonce] = useState(0);
+  const [sourceIsHls, setSourceIsHls] = useState<boolean | undefined>(undefined);
   const tgTicketRequestId = useRef(0);
-  const tgMetadataTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const TG_METADATA_TIMEOUT_MS = 25000;
+  const tgAutoRetryRef = useRef(0);
+  const recordedViewVideoIdRef = useRef<string | null>(null);
+  const recordViewMutateRef = useRef(recordView.mutate);
+  recordViewMutateRef.current = recordView.mutate;
 
-  // videoSourceType and telegramVideoId are returned by the backend but not in
-  // the generated VideoDetail type — cast to access them safely.
-  const videoExt = video as (typeof video & { videoSourceType?: string; telegramVideoId?: string }) | undefined;
-  const isTelegramVideo = videoExt?.videoSourceType === "telegram" && !!videoExt?.telegramVideoId;
+  // Detect Telegram videos BOTH via videoSourceType AND URL pattern so legacy
+  // videos whose videoSourceType wasn't flagged still resolve signed tickets.
+  const videoExt = video as (typeof video & {
+    videoSourceType?: string;
+    telegramVideoId?: string | null;
+    streamUrl?: string | null;
+    streamTicket?: string | null;
+  }) | undefined;
+  const matchedTgMatch = video?.videoUrl?.match(/\/api\/(?:telegram-videos\/([0-9a-f-]+)\/stream|telegram\/stream\/([0-9a-f-]+))/i);
+  const matchedTgId = matchedTgMatch?.[1] || matchedTgMatch?.[2];
+  const resolvedTgVideoId = videoExt?.telegramVideoId || matchedTgId;
+  const isTelegramVideo = (videoExt?.videoSourceType === "telegram" || !!matchedTgId) && !!resolvedTgVideoId;
   const directVideoUrl = !isTelegramVideo ? video?.videoUrl?.trim() || "" : "";
 
-  const handleDirectVideoError = async (event: SyntheticEvent<HTMLVideoElement>) => {
-    setDirectVideoLoading(false);
-    const code = event.currentTarget.error?.code;
-    const url = directVideoUrl;
-    const probed = url ? await probeStreamError(url) : null;
-    setDirectVideoError(probed ?? describeVideoPlaybackError(code));
-  };
-
-  useEffect(() => {
-    if (!directVideoLoading || !directVideoUrl) return;
-    const timeout = setTimeout(async () => {
-      if (directVideoRef.current?.readyState === 0) {
-        const probed = await probeStreamError(directVideoUrl);
-        setDirectVideoLoading(false);
-        setDirectVideoError(
-          probed ?? "Video belum menerima data dari sumber. Periksa koneksi lalu coba lagi.",
-        );
+  const inspectPlaybackInfo = useCallback(async (): Promise<string | null> => {
+    if (!id) return null;
+    const token = getToken();
+    try {
+      const res = await fetch(`/api/videos/${id}/playback-info`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+        cache: "no-store",
+      });
+      const info = await res.json().catch(() => null);
+      if (info?.available === false && typeof info.message === "string") {
+        return info.message;
       }
-    }, 25000);
-    return () => clearTimeout(timeout);
-  }, [directVideoLoading, directVideoUrl]);
-
-  useEffect(() => {
-    setDirectVideoError(null);
+      if (typeof info?.isHls === "boolean") {
+        setSourceIsHls(info.isHls);
+      }
+      return null;
+    } catch {
+      return null;
+    }
   }, [id]);
 
   const loadTgStreamTicket = useCallback(async (resumeAt?: number) => {
-    if (!videoExt?.telegramVideoId) return;
+    if (!resolvedTgVideoId) return;
     const requestId = ++tgTicketRequestId.current;
     setTgStreamLoading(true);
     setTgStreamError(null);
     setTgStreamSrc(null);
+    if (resumeAt && resumeAt > 0) setResumePos(resumeAt);
+
     const token = getToken();
     try {
-      const response = await fetch(`/api/telegram-videos/${videoExt.telegramVideoId}/stream-ticket`, {
+      const response = await fetch(`/api/telegram-videos/${resolvedTgVideoId}/stream-ticket`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -117,16 +115,16 @@ export default function VideoDetailPage() {
           : response.status === 403
             ? "Akun ini tidak memiliki akses untuk memutar video."
             : response.status === 404
-              ? "Video tidak ditemukan atau sumbernya tidak tersedia."
+              ? "Video Telegram tidak ditemukan atau sumbernya telah dihapus."
               : "Server tidak dapat menyiapkan pemutaran video.";
         throw new Error(message);
       }
       if (typeof data?.ticket !== "string" || !data.ticket) {
         throw new Error("Server tidak mengirim tiket pemutaran yang valid.");
       }
-      const url = `/api/telegram-videos/${videoExt.telegramVideoId}/stream?ticket=${encodeURIComponent(data.ticket)}`;
+      const url = `/api/telegram-videos/${resolvedTgVideoId}/stream?ticket=${encodeURIComponent(data.ticket)}`;
       if (requestId === tgTicketRequestId.current) {
-        setTgStreamSrc(resumeAt && resumeAt > 0 ? `${url}#t=${resumeAt}` : url);
+        setTgStreamSrc(url);
       }
     } catch (err) {
       if (requestId === tgTicketRequestId.current) {
@@ -135,78 +133,42 @@ export default function VideoDetailPage() {
     } finally {
       if (requestId === tgTicketRequestId.current) setTgStreamLoading(false);
     }
-  }, [videoExt?.telegramVideoId]);
+  }, [resolvedTgVideoId]);
 
   useEffect(() => {
-    if (isTelegramVideo && video && video.hasAccess !== false) {
-      tgTicketRetries.current = 0;
-      loadTgStreamTicket();
-    }
-  }, [isTelegramVideo, video, loadTgStreamTicket]);
+    tgAutoRetryRef.current = 0;
+    setResumePos(0);
+    setSourceIsHls(undefined);
+    setTgStreamLoading(false);
+    setTgStreamError(null);
+    setTgStreamSrc(null);
+  }, [id]);
 
-  const handleTgVideoError = async () => {
-    const el = tgVideoRef.current;
-    const code = el?.error?.code;
-    if (tgMetadataTimeout.current) {
-      clearTimeout(tgMetadataTimeout.current);
-      tgMetadataTimeout.current = null;
-    }
-    if (tgStreamSrc) {
-      const probed = await probeStreamError(tgStreamSrc);
-      if (probed) {
-        setTgStreamError(probed);
+  const videoId = video?.id;
+  const videoHasAccess = video?.hasAccess;
+  const inlineStreamUrl = videoExt?.streamUrl ?? null;
+  useEffect(() => {
+    if (isTelegramVideo && videoId && videoHasAccess !== false) {
+      if (inlineStreamUrl) {
+        setTgStreamError(null);
+        setTgStreamLoading(false);
+        setTgStreamSrc(inlineStreamUrl);
         return;
       }
+      void loadTgStreamTicket();
     }
-    // A new ticket can recover a transient network interruption, but cannot
-    // repair an unsupported codec or malformed media response.
-    if (code === 2 && tgTicketRetries.current < 1) {
-      tgTicketRetries.current += 1;
-      void loadTgStreamTicket(el?.currentTime ?? 0);
-      return;
-    }
-    setTgStreamError(describeVideoPlaybackError(code));
-  };
-
-  const handleTgLoadedMetadata = () => {
-    if (tgMetadataTimeout.current) {
-      clearTimeout(tgMetadataTimeout.current);
-      tgMetadataTimeout.current = null;
-    }
-  };
-
-  const handleTgVideoPlaying = () => {
-    // Only reset after actual playback starts so repeated metadata-only
-    // failures cannot create an automatic retry loop.
-    tgTicketRetries.current = 0;
-  };
+  }, [isTelegramVideo, videoId, videoHasAccess, inlineStreamUrl, loadTgStreamTicket]);
 
   useEffect(() => {
-    if (!tgStreamSrc) return;
-    if (tgMetadataTimeout.current) clearTimeout(tgMetadataTimeout.current);
-    tgMetadataTimeout.current = setTimeout(async () => {
-      const el = tgVideoRef.current;
-      if (el && el.readyState === 0) {
-        const probed = await probeStreamError(tgStreamSrc);
-        setTgStreamError(
-          probed ?? "Video lambat dimuat dari server. Periksa koneksi dan coba lagi.",
-        );
-      }
-    }, TG_METADATA_TIMEOUT_MS);
-    return () => {
-      if (tgMetadataTimeout.current) clearTimeout(tgMetadataTimeout.current);
-    };
-  }, [tgStreamSrc]);
-
-  useEffect(() => {
-    if (id && video && video.hasAccess !== false) {
+    if (id && videoId && videoHasAccess !== false && recordedViewVideoIdRef.current !== videoId) {
       const timer = setTimeout(() => {
-        recordView.mutate({ id });
+        recordedViewVideoIdRef.current = videoId;
+        recordViewMutateRef.current({ id });
       }, 5000);
       return () => clearTimeout(timer);
     }
     return undefined;
-  }, [id, video, recordView]);
+  }, [id, videoId, videoHasAccess]);
 
   const handleLike = () => {
     if (!user) {
@@ -231,7 +193,7 @@ export default function VideoDetailPage() {
     addComment.mutate({ id, data: { content: commentText } }, {
       onSuccess: () => {
         setCommentText("");
-        queryClient.invalidateQueries({ queryKey: [`/api/videos/${id}/comments`] });
+        queryClient.invalidateQueries({ queryKey: getFetchVideoCommentsQueryKey(id) });
         toast({ title: "Komentar terkirim!" });
       }
     });
@@ -240,8 +202,15 @@ export default function VideoDetailPage() {
   if (isLoading) {
     return (
       <AppLayout>
-        <div className="flex items-center justify-center min-h-[50vh]">
-          <div className="w-12 h-12 rounded-full border-4 border-purple-200 border-t-purple-600 animate-spin" />
+        <div className="max-w-4xl mx-auto px-4 pt-6 space-y-4">
+          <Skeleton className="w-full aspect-video rounded-3xl" />
+          <div className="bg-white rounded-3xl p-4 border border-slate-100 flex items-center gap-3">
+            <Skeleton className="h-12 w-12 rounded-full" />
+            <div className="flex-1 space-y-2">
+              <Skeleton className="h-4 w-1/3" />
+              <Skeleton className="h-3 w-1/5" />
+            </div>
+          </div>
         </div>
       </AppLayout>
     );
@@ -264,6 +233,12 @@ export default function VideoDetailPage() {
   const isLocked = (video.visibility
     ? video.visibility !== "public"
     : video.type === "premium") && !video.hasAccess;
+
+  const activeSrc = isTelegramVideo
+    ? tgStreamSrc
+    : directVideoUrl
+      ? `${directVideoUrl}${directReloadNonce > 0 ? (directVideoUrl.includes("?") ? "&" : "?") + "_r=" + directReloadNonce : ""}`
+      : null;
 
   return (
     <AppLayout>
@@ -300,87 +275,50 @@ export default function VideoDetailPage() {
               <Rocket className="h-6 w-6 text-white" />
             </div>
             <div className="w-full aspect-video bg-black rounded-3xl overflow-hidden shadow-md border-4 border-white">
-              {isTelegramVideo ? (
-                tgStreamError ? (
-                  <div className="flex flex-col items-center justify-center gap-3 h-full py-20 px-4 text-center">
-                    <AlertCircle className="h-10 w-10 text-red-500" />
-                    <p className="text-sm font-semibold text-white">Video gagal diputar.</p>
-                    <p className="text-xs text-white/60">{tgStreamError}</p>
-                    <Button
-                      size="sm" variant="secondary"
-                      disabled={tgStreamLoading}
-                      onClick={() => {
-                        tgTicketRetries.current = 0;
-                        void loadTgStreamTicket(tgVideoRef.current?.currentTime ?? 0);
-                      }}
-                    >
-                      {tgStreamLoading ? "Memuat..." : "Coba Lagi"}
-                    </Button>
-                  </div>
-                ) : tgStreamLoading || !tgStreamSrc ? (
-                  <div className="flex items-center justify-center h-full">
-                    <Loader2 className="h-8 w-8 animate-spin text-white/60" />
-                  </div>
-                ) : (
-                  <video
-                    ref={tgVideoRef}
-                    controls
-                    autoPlay
-                    playsInline
-                    preload="metadata"
-                    poster={video.thumbnail || ''}
-                    className="w-full h-full object-contain"
-                    src={tgStreamSrc}
-                    onError={handleTgVideoError}
-                    onLoadedMetadata={handleTgLoadedMetadata}
-                    onPlaying={handleTgVideoPlaying}
-                  />
-                )
-              ) : (
-                <div className="relative h-full w-full">
-                  {directVideoUrl && (
-                    <video
-                      ref={directVideoRef}
-                      controls
-                      autoPlay
-                      playsInline
-                      preload="metadata"
-                      poster={video.thumbnail || ""}
-                      className="h-full w-full object-contain"
-                      src={directVideoUrl}
-                      onLoadStart={() => setDirectVideoLoading(true)}
-                      onCanPlay={() => setDirectVideoLoading(false)}
-                      onError={handleDirectVideoError}
-                    />
-                  )}
-                  {directVideoLoading && !directVideoError && directVideoUrl && (
-                    <div className="absolute inset-0 flex items-center justify-center bg-black/40">
-                      <Loader2 className="h-8 w-8 animate-spin text-white/80" />
-                    </div>
-                  )}
-                  {(directVideoError || !directVideoUrl) && (
-                    <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-4 text-center">
-                      <AlertCircle className="h-10 w-10 text-red-500" />
-                      <p className="text-sm font-semibold text-white">Video gagal diputar.</p>
-                      <p className="text-xs text-white/70">
-                        {directVideoError || "URL video tidak tersedia dari server."}
-                      </p>
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        disabled={directVideoLoading || !directVideoUrl}
-                        onClick={() => {
-                          setDirectVideoError(null);
-                          setDirectVideoLoading(true);
-                          directVideoRef.current?.load();
-                        }}
-                      >
-                        {directVideoLoading ? "Memuat..." : "Coba Lagi"}
-                      </Button>
-                    </div>
-                  )}
-                </div>
-              )}
+              <SmartVideoPlayer
+                src={activeSrc}
+                poster={video.thumbnail || undefined}
+                autoPlay
+                preload="auto"
+                isHls={sourceIsHls}
+                resumeAt={resumePos}
+                externalLoading={isTelegramVideo ? tgStreamLoading : false}
+                externalError={
+                  isTelegramVideo
+                    ? tgStreamError
+                    : !directVideoUrl
+                      ? "URL video tidak tersedia dari server."
+                      : null
+                }
+                onInspectSource={inspectPlaybackInfo}
+                onTransientError={async (pos) => {
+                  if (tgAutoRetryRef.current >= 2) return false;
+                  tgAutoRetryRef.current += 1;
+                  if (isTelegramVideo) {
+                    await refetchVideo().catch(() => {});
+                    await loadTgStreamTicket(pos);
+                    return true;
+                  }
+                  const refreshed = await refetchVideo();
+                  if (refreshed.data?.videoUrl) {
+                    setResumePos(pos);
+                    setDirectReloadNonce((n) => n + 1);
+                    return true;
+                  }
+                  return false;
+                }}
+                onManualRetry={(pos) => {
+                  tgAutoRetryRef.current = 0;
+                  setResumePos(pos);
+                  if (isTelegramVideo) {
+                    void refetchVideo().finally(() => {
+                      void loadTgStreamTicket(pos);
+                    });
+                  } else {
+                    void refetchVideo().then(() => setDirectReloadNonce((n) => n + 1));
+                  }
+                }}
+              />
             </div>
           </div>
         )}
@@ -456,7 +394,6 @@ export default function VideoDetailPage() {
             {!comments?.data?.length ? (
               <div className="py-8 flex flex-col items-center justify-center text-center">
                 <div className="w-20 h-20 mb-3 bg-green-50 rounded-full flex items-center justify-center border border-green-100 shadow-sm">
-                  {/* Cute Dinosaur / Dragon SVG */}
                   <svg width="40" height="40" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
                     <path d="M12 22C14 22 15.5 21 16 19.5C16.5 18 16.5 16 16.5 16C16.5 16 18 16 19 15C20 14 20 12 20 12C20 12 20.5 11.5 21 10C21.5 8.5 21 7 21 7C21 7 20 6.5 18 6.5C16 6.5 15 7 15 7C15 7 14 5 12 4C10 3 8 4 8 4C8 4 7.5 5 7.5 6C7.5 7 8 8 8 8C8 8 6.5 9 5 10C3.5 11 3 13 3 13C3 13 4 14 5 15C6 16 8 16 8 16C8 16 8 18 8.5 19.5C9 21 10.5 22 12 22Z" fill="#22C55E"/>
                     <circle cx="10" cy="8" r="1.5" fill="white"/>
@@ -488,10 +425,14 @@ export default function VideoDetailPage() {
         {/* Up Next */}
         {relatedVideos && relatedVideos.length > 0 && (
           <div className="mx-4 mt-6">
-            <h3 className="text-lg font-heading font-extrabold text-slate-800 mb-3 px-1">Selanjutnya</h3>
+            <WordRevealTitle
+              as="h3"
+              text="Selanjutnya"
+              className="text-lg font-heading font-extrabold text-slate-800 mb-3 px-1"
+            />
             <div className="flex flex-col gap-3">
-              {relatedVideos.map((rv: any) => (
-                <VideoCard key={rv.id} video={rv} layout="list" />
+              {relatedVideos.map((rv: any, idx: number) => (
+                <VideoCard key={rv.id} video={rv} layout="list" index={idx} />
               ))}
             </div>
           </div>

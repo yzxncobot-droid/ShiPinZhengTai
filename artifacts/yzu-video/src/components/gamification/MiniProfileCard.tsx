@@ -8,7 +8,7 @@ import { useState } from "react";
 import { useLocation } from "wouter";
 import { usePublicGamification } from "@/lib/gamification-api";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
-import { Loader2 } from "lucide-react";
+import { Loader2, Trophy, Film } from "lucide-react";
 
 interface MiniProfileCardProps {
   userId: string;
@@ -98,16 +98,16 @@ export function MiniProfileCard({ userId, username, avatar, onClose }: MiniProfi
           {/* Stats row */}
           <div className="px-4 py-2.5 flex items-center gap-4 border-b border-slate-50">
             {gamification?.achievementCount != null && (
-              <div className="flex items-center gap-1">
-                <span className="text-sm">🏆</span>
-                <span className="text-xs font-bold text-slate-700">{gamification.achievementCount}</span>
+              <div className="flex items-center gap-1.5">
+                <Trophy className="h-3.5 w-3.5 text-amber-500" />
+                <span className="text-xs font-bold text-slate-700 tabular-nums">{gamification.achievementCount}</span>
                 <span className="text-[9px] text-slate-400">Achievement</span>
               </div>
             )}
             {gamification?.videosWatched != null && (
-              <div className="flex items-center gap-1">
-                <span className="text-sm">🎬</span>
-                <span className="text-xs font-bold text-slate-700">{gamification.videosWatched}</span>
+              <div className="flex items-center gap-1.5">
+                <Film className="h-3.5 w-3.5 text-purple-500" />
+                <span className="text-xs font-bold text-slate-700 tabular-nums">{gamification.videosWatched}</span>
                 <span className="text-[9px] text-slate-400">Video</span>
               </div>
             )}

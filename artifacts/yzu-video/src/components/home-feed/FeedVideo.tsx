@@ -1,9 +1,12 @@
 import { useRef, useEffect, useState, useCallback } from "react";
 import { useLocation } from "wouter";
 import { motion } from "framer-motion";
-import { Star, Heart, MessageCircle, Volume2, VolumeX } from "lucide-react";
+import { Star, Heart, MessageCircle, Volume2, VolumeX, AlertCircle, RotateCcw, Play } from "lucide-react";
 import type { HomeFeedVideoItem } from "@/lib/home-feed-api";
 import { toggleHomeFeedLike } from "@/lib/home-feed-api";
+import { tgApi } from "@/lib/telegram-api";
+import { probeStreamError } from "@/lib/probe-stream-error";
+import { describeVideoPlaybackError } from "@/lib/video-playback-error";
 import { useAuth } from "@/lib/auth";
 import { RewardModal } from "./RewardModal";
 import { CommentSheet } from "./CommentSheet";
@@ -12,6 +15,26 @@ function formatCount(n: number): string {
   if (n >= 1_000_000) return (n / 1_000_000).toFixed(1).replace(/\.0$/, "") + "M";
   if (n >= 1_000) return (n / 1_000).toFixed(1).replace(/\.0$/, "") + "K";
   return String(n);
+}
+
+function extractTelegramStreamId(url?: string | null): string | null {
+  if (!url) return null;
+  const match = url.match(/\/api\/(?:telegram-videos\/([0-9a-f-]+)\/stream|telegram\/stream\/([0-9a-f-]+))/i);
+  return match?.[1] ?? match?.[2] ?? null;
+}
+
+function mapFeedErrorMessage(raw: unknown): string {
+  const msg = raw instanceof Error ? raw.message : String(raw || "");
+  if (/auth|401|unauthorized|login/i.test(msg)) {
+    return "Silakan login untuk memutar video ini.";
+  }
+  if (/403|forbidden|access|premium/i.test(msg)) {
+    return "Akun ini tidak memiliki akses untuk memutar video ini.";
+  }
+  if (/404|not found|tidak ditemukan/i.test(msg)) {
+    return "Video tidak ditemukan atau sumbernya telah dihapus.";
+  }
+  return msg || "Video tidak dapat dimuat.";
 }
 
 interface FeedVideoProps {
@@ -38,6 +61,56 @@ export function FeedVideo({ video, isActive, preload, onStatsChange }: FeedVideo
   const [commentOpen, setCommentOpen] = useState(false);
   const [likeBusy, setLikeBusy] = useState(false);
 
+  const tgStreamId = extractTelegramStreamId(video.videoUrl);
+  const needsTicket = Boolean(tgStreamId && !video.videoUrl?.includes("ticket="));
+  const [resolvedSrc, setResolvedSrc] = useState<string | null>(needsTicket ? null : video.videoUrl);
+  const [sourceLoading, setSourceLoading] = useState(false);
+  const [buffering, setBuffering] = useState(false);
+  const [pausedByUser, setPausedByUser] = useState(false);
+  const [playbackError, setPlaybackError] = useState<string | null>(null);
+  const [retrying, setRetrying] = useState(false);
+  const retryCountRef = useRef(0);
+  const stallWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearStallWatchdog = useCallback(() => {
+    if (stallWatchdogRef.current) {
+      clearTimeout(stallWatchdogRef.current);
+      stallWatchdogRef.current = null;
+    }
+  }, []);
+
+  const loadSource = useCallback(async () => {
+    setPlaybackError(null);
+    if (!tgStreamId || !needsTicket) {
+      setResolvedSrc(video.videoUrl || null);
+      if (!video.videoUrl) {
+        setPlaybackError("URL video tidak tersedia.");
+      }
+      return;
+    }
+    setSourceLoading(true);
+    try {
+      const res = await tgApi.createStreamTicket(tgStreamId);
+      setResolvedSrc(tgApi.streamUrl(tgStreamId, res.ticket));
+    } catch (err: unknown) {
+      setResolvedSrc(null);
+      setBuffering(false);
+      setPlaybackError(mapFeedErrorMessage(err));
+    } finally {
+      setSourceLoading(false);
+    }
+  }, [tgStreamId, needsTicket, video.videoUrl]);
+
+  useEffect(() => {
+    retryCountRef.current = 0;
+    if (preload) {
+      void loadSource();
+    } else {
+      clearStallWatchdog();
+      setBuffering(false);
+    }
+  }, [preload, loadSource, clearStallWatchdog]);
+
   // Sync from server data when the video identity or stats change
   useEffect(() => {
     setLiked(video.isLiked);
@@ -49,14 +122,117 @@ export function FeedVideo({ video, isActive, preload, onStatsChange }: FeedVideo
   // Autoplay / pause based on active state
   useEffect(() => {
     const el = videoRef.current;
-    if (!el) return;
+    if (!el || !resolvedSrc || playbackError) {
+      clearStallWatchdog();
+      setBuffering(false);
+      return;
+    }
     if (isActive) {
+      setPausedByUser(false);
       el.currentTime = 0;
-      el.play().catch(() => {/* autoplay may be blocked until interaction */});
+      if (el.readyState < 3) {
+        setBuffering(true);
+      }
+      el.play()
+        .then(() => {
+          if (el.readyState >= 3 || !el.paused) {
+            setBuffering(false);
+          }
+        })
+        .catch(() => {
+          setBuffering(false);
+          setPausedByUser(true);
+        });
     } else {
+      clearStallWatchdog();
+      setBuffering(false);
       el.pause();
     }
-  }, [isActive]);
+  }, [isActive, resolvedSrc, playbackError, clearStallWatchdog]);
+
+  useEffect(() => () => clearStallWatchdog(), [clearStallWatchdog]);
+
+  const armStallWatchdog = useCallback(() => {
+    clearStallWatchdog();
+    if (!isActive || !resolvedSrc || playbackError) return;
+    stallWatchdogRef.current = setTimeout(async () => {
+      const el = videoRef.current;
+      if (!el || !isActive || el.paused || el.ended || el.readyState >= 3) {
+        setBuffering(false);
+        return;
+      }
+      if (resolvedSrc) {
+        const probed = await probeStreamError(resolvedSrc);
+        if (probed) {
+          setBuffering(false);
+          setPlaybackError(probed);
+          return;
+        }
+      }
+      if (retryCountRef.current < 1) {
+        retryCountRef.current += 1;
+        await loadSource();
+        return;
+      }
+      setBuffering(false);
+      setPlaybackError("Koneksi streaming melambat. Tekan Coba Lagi untuk memutar ulang.");
+    }, 20_000);
+  }, [isActive, resolvedSrc, playbackError, clearStallWatchdog, loadSource]);
+
+  const handleVideoError = async () => {
+    clearStallWatchdog();
+    setBuffering(false);
+    const el = videoRef.current;
+    const code = el?.error?.code;
+    if (resolvedSrc) {
+      const probed = await probeStreamError(resolvedSrc);
+      if (probed) {
+        setPlaybackError(probed);
+        return;
+      }
+    }
+    if ((code === 2 || code === 4) && retryCountRef.current < 1) {
+      retryCountRef.current += 1;
+      await loadSource();
+      return;
+    }
+    setPlaybackError(describeVideoPlaybackError(code));
+  };
+
+  const handleManualRetry = async () => {
+    setRetrying(true);
+    retryCountRef.current = 0;
+    try {
+      await loadSource();
+      if (!needsTicket && videoRef.current) {
+        videoRef.current.load();
+      }
+    } finally {
+      setRetrying(false);
+    }
+  };
+
+  const togglePlay = useCallback(() => {
+    const el = videoRef.current;
+    if (!el || !isActive || playbackError) return;
+    if (el.paused) {
+      setPausedByUser(false);
+      if (el.readyState < 3) setBuffering(true);
+      el.play()
+        .then(() => {
+          setBuffering(false);
+          clearStallWatchdog();
+        })
+        .catch(() => {
+          setBuffering(false);
+        });
+    } else {
+      el.pause();
+      setPausedByUser(true);
+      setBuffering(false);
+      clearStallWatchdog();
+    }
+  }, [isActive, playbackError, clearStallWatchdog]);
 
   const toggleMute = useCallback(() => {
     const el = videoRef.current;
@@ -65,7 +241,10 @@ export function FeedVideo({ video, isActive, preload, onStatsChange }: FeedVideo
     el.muted = next;
     setMuted(next);
     // Unmuted play requires user gesture — this click counts
-    if (next && isActive) el.play().catch(() => {});
+    if (!next && isActive) {
+      setPausedByUser(false);
+      el.play().catch(() => {});
+    }
   }, [muted, isActive]);
 
   async function handleLike() {
@@ -121,25 +300,104 @@ export function FeedVideo({ video, isActive, preload, onStatsChange }: FeedVideo
 
   return (
     <section
-      className="relative h-[100dvh] w-full snap-start snap-always overflow-hidden bg-slate-100"
+      className="relative h-[100dvh] w-full snap-start snap-always overflow-hidden bg-black"
     >
-      {/* Video / placeholder */}
-      {preload ? (
+      {/* Video / error / placeholder */}
+      {playbackError ? (
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-black/90 px-6 text-center z-10">
+          <AlertCircle className="h-9 w-9 text-red-500" />
+          <p className="text-sm font-semibold text-white">Video gagal diputar.</p>
+          <p className="text-xs text-white/75 max-w-xs">{playbackError}</p>
+          <button
+            type="button"
+            onClick={handleManualRetry}
+            disabled={retrying}
+            className="inline-flex items-center gap-1.5 rounded-full bg-white/15 px-4 py-1.5 text-xs font-semibold text-white hover:bg-white/25 transition"
+          >
+            <RotateCcw className={`h-3.5 w-3.5 ${retrying ? "animate-spin" : ""}`} />
+            {retrying ? "Memuat..." : "Coba Lagi"}
+          </button>
+        </div>
+      ) : preload && resolvedSrc ? (
         <video
           ref={videoRef}
-          src={video.videoUrl}
+          src={resolvedSrc}
           poster={video.thumbnail ?? undefined}
           className="absolute inset-0 h-full w-full object-cover"
           playsInline
           loop
           muted={muted}
           preload={isActive ? "auto" : "metadata"}
+          onClick={togglePlay}
+          onLoadedData={() => {
+            clearStallWatchdog();
+            setBuffering(false);
+          }}
+          onCanPlay={() => {
+            clearStallWatchdog();
+            setBuffering(false);
+          }}
+          onCanPlayThrough={() => {
+            clearStallWatchdog();
+            setBuffering(false);
+          }}
+          onPlaying={() => {
+            clearStallWatchdog();
+            setBuffering(false);
+            setPausedByUser(false);
+            retryCountRef.current = 0;
+          }}
+          onTimeUpdate={() => {
+            if (buffering) {
+              clearStallWatchdog();
+              setBuffering(false);
+            }
+          }}
+          onPause={() => {
+            clearStallWatchdog();
+            setBuffering(false);
+          }}
+          onSuspend={() => {
+            const el = videoRef.current;
+            if (el && (el.readyState >= 2 || el.paused)) {
+              clearStallWatchdog();
+              setBuffering(false);
+            }
+          }}
+          onWaiting={() => {
+            if (isActive && !videoRef.current?.paused) {
+              setBuffering(true);
+              armStallWatchdog();
+            }
+          }}
+          onStalled={() => {
+            const el = videoRef.current;
+            if (isActive && el && !el.paused && el.readyState < 3) {
+              setBuffering(true);
+              armStallWatchdog();
+            }
+          }}
+          onError={handleVideoError}
         />
       ) : (
         <div
           className="absolute inset-0 h-full w-full bg-cover bg-center"
           style={{ backgroundImage: video.thumbnail ? `url(${video.thumbnail})` : undefined, backgroundColor: "#1a1030" }}
         />
+      )}
+
+      {/* Subtle paused indicator when user pauses or autoplay is blocked */}
+      {isActive && !playbackError && !sourceLoading && pausedByUser && (
+        <button
+          type="button"
+          onClick={togglePlay}
+          aria-label="Putar video"
+          className="absolute inset-0 z-10 flex items-center justify-center bg-black/15"
+        >
+          <span className="flex h-14 w-14 items-center justify-center rounded-full bg-black/55 text-white backdrop-blur">
+            <Play className="ml-0.5 h-7 w-7 fill-white" />
+          </span>
+        </button>
       )}
 
       {/* Gradient overlay for readability (bottom) */}
