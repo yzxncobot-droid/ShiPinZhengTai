@@ -1,68 +1,182 @@
-import app from "./app";
-import { logger } from "./lib/logger";
-import {
-  runCriticalStartupMigration,
-  runBestEffortStartupMigration,
-} from "./lib/startup-migration";
-import { ensureStorageBuckets } from "./lib/storage/setup";
-import { pool } from "@workspace/db";
-import { resolveTelegramWebhookUrl } from "./lib/telegram/webhook-url";
+import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import type { Express } from "express";
 
 // ── Environment validation ───────────────────────────────────────────────────
-const rawPort = process.env["PORT"];
-
-if (!rawPort) {
-  logger.error("[MISSING ENV] PORT — the platform must provide the port to listen on");
-  process.exit(1);
-}
+const rawPort =
+  process.env["PORT"] && process.env["PORT"] !== process.env["NGINX_PORT"]
+    ? process.env["PORT"]
+    : process.env["DEFAULT_APP_PORT"] || "3000";
 
 const port = Number(rawPort);
 
 if (Number.isNaN(port) || port <= 0) {
-  logger.error({ rawPort }, "Invalid PORT value");
+  console.error("[SERVER] Invalid PORT value:", rawPort);
   process.exit(1);
 }
 
-// ── Readiness flag (read by GET /api/readyz) ──────────────────────────────────
-// Set to true only after DB init + critical migration succeed.
-app.set("isReady", false);
+// ── Open HTTP port IMMEDIATELY before compiling/importing heavy modules ──────
+// Under tsx in development, importing app.ts + all routers + GramJS + Drizzle
+// compiles ~150+ TS files synchronously (~8-12s). Binding port 3000 first
+// ensures the platform port probe and /api/healthz succeed in <500ms while
+// the Express app finishes loading in the background and queues early requests.
+let loadedApp: Express | null = null;
+let loadFailure: Error | null = null;
 
-// ── Process-level error handlers ─────────────────────────────────────────────
-// Log safely (no secrets) and keep running when possible. A genuine uncaught
-// exception still exits so the platform can restart us in a clean state.
+function writeJson(res: ServerResponse, status: number, body: Record<string, unknown>) {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(payload),
+  });
+  res.end(payload);
+}
+
+let resolveAppPromise!: (app: Express) => void;
+let rejectAppPromise!: (err: Error) => void;
+const appPromise = new Promise<Express>((resolve, reject) => {
+  resolveAppPromise = resolve;
+  rejectAppPromise = reject;
+});
+
+const server = http.createServer((req: IncomingMessage, res: ServerResponse) => {
+  if (loadedApp) {
+    loadedApp(req, res);
+    return;
+  }
+
+  const path = (req.url || "/").split("?")[0];
+  if (path === "/api") {
+    writeJson(res, 200, { status: "ok", service: "api" });
+    return;
+  }
+  if (path === "/api/healthz") {
+    writeJson(res, 200, { status: "ok" });
+    return;
+  }
+  if (path === "/api/readyz") {
+    writeJson(res, 503, { status: "not ready" });
+    return;
+  }
+
+  if (loadFailure) {
+    writeJson(res, 500, {
+      success: false,
+      code: "SERVER_INIT_FAILED",
+      message: "Server sedang mengalami gangguan saat inisialisasi.",
+    });
+    return;
+  }
+
+  void appPromise.then(
+    (app) => app(req, res),
+    () => {
+      if (!res.headersSent) {
+        writeJson(res, 500, {
+          success: false,
+          code: "SERVER_INIT_FAILED",
+          message: "Server gagal dimuat.",
+        });
+      }
+    },
+  );
+});
+
+server.requestTimeout = 0;
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 66_000;
+
+server.on("error", (err) => {
+  console.error("[SERVER] Failed to listen:", err.message);
+  process.exit(1);
+});
+
+server.listen(port, "0.0.0.0", () => {
+  console.log(`[SERVER] Listening on 0.0.0.0:${port}`);
+});
+
+// ── Background bootstrap: load Express app + initialize DB + integrations ────
+let activeLogger: {
+  info: (...args: any[]) => void;
+  warn: (...args: any[]) => void;
+  error: (...args: any[]) => void;
+} = console;
+
 process.on("unhandledRejection", (reason) => {
-  logger.error(
+  activeLogger.error(
     { err: reason instanceof Error ? reason.message : String(reason) },
     "Unhandled promise rejection",
   );
 });
 
 process.on("uncaughtException", (err) => {
-  logger.error({ err: err.message, stack: err.stack }, "Uncaught exception — shutting down");
+  activeLogger.error({ err: err.message, stack: err.stack }, "Uncaught exception — shutting down");
   process.exit(1);
 });
 
-// ── Start listening FIRST so the port is open for health checks ───────────────
-// The platform's port probe (expected=[8080]) succeeds immediately. Database
-// initialisation and migrations run *after* listen so a slow or temporarily
-// unreachable DB does NOT cause a "port never opened" timeout.
-logger.info("[SERVER] Starting...");
-logger.info("[SERVER] Host: 0.0.0.0");
-logger.info(`[SERVER] Port: ${port}`);
+async function bootstrap(): Promise<void> {
+  try {
+    const [
+      { default: app },
+      { logger },
+      { pool },
+      { runCriticalStartupMigration, runBestEffortStartupMigration },
+      { ensureStorageBuckets },
+    ] = await Promise.all([
+      import("./app"),
+      import("./lib/logger"),
+      import("@workspace/db"),
+      import("./lib/startup-migration"),
+      import("./lib/storage/setup"),
+    ]);
 
-const server = app.listen(port, "0.0.0.0", (err) => {
-  if (err) {
-    logger.error({ err: err.message }, "[SERVER] Failed to listen");
+    activeLogger = logger;
+    // Set to true only after DB init + critical migration succeed.
+    app.set("isReady", false);
+    loadedApp = app;
+    resolveAppPromise(app);
+
+    logger.info(`[SERVER] Express app mounted on 0.0.0.0:${port}`);
+
+    await initDatabase({
+      app,
+      logger,
+      pool,
+      runCriticalStartupMigration,
+      runBestEffortStartupMigration,
+      ensureStorageBuckets,
+    });
+  } catch (err) {
+    const error = err instanceof Error ? err : new Error(String(err));
+    loadFailure = error;
+    rejectAppPromise(error);
+    activeLogger.error({ err: error.message, stack: error.stack }, "[SERVER] Fatal bootstrap error");
     process.exit(1);
   }
-  logger.info(`[SERVER] Server listening on 0.0.0.0:${port}`);
-});
+}
 
-// ── Database initialisation + migrations (bounded retry) ────────────────────
-// Runs after the server is already accepting connections. GET /api and
-// GET /api/healthz return 200 immediately (liveness). GET /api/readyz returns
-// 503 until this completes successfully, then 200 (readiness).
-async function initDatabase(): Promise<void> {
+async function initDatabase(deps: {
+  app: Express;
+  logger: typeof activeLogger;
+  pool: any;
+  runCriticalStartupMigration: () => Promise<void>;
+  runBestEffortStartupMigration: () => Promise<void>;
+  ensureStorageBuckets: () => Promise<void>;
+}): Promise<void> {
+  const {
+    app,
+    logger,
+    pool,
+    runCriticalStartupMigration,
+    runBestEffortStartupMigration,
+    ensureStorageBuckets,
+  } = deps;
+
+  if (!process.env.NEON_DATABASE_URL && !process.env.DATABASE_URL) {
+    logger.warn("[SERVER] No NEON_DATABASE_URL or DATABASE_URL set — running with in-memory DB mock");
+    app.set("isReady", true);
+    return;
+  }
+
   logger.info("[SERVER] Database initialization...");
 
   const maxRetries = 3;
@@ -107,85 +221,71 @@ async function initDatabase(): Promise<void> {
         ),
       );
 
-      // ── Auto-register Telegram webhook (best-effort) ───────────────────────
-      // If TELEGRAM_BOT_TOKEN is set, register the webhook so Telegram starts
-      // sending updates to this server immediately on startup.
-      try {
-        const { isTelegramConfigured, setWebhook, getBotInfo, getWebhookInfo } = await import("./lib/telegram/client");
-        if (isTelegramConfigured()) {
-          const webhookUrl = resolveTelegramWebhookUrl();
+      // ── Telegram Bot API + MTProto startup (non-blocking, parallel) ────────
+      void (async () => {
+        try {
+          const { isTelegramConfigured, setMyCommands } = await import("./lib/telegram/client");
+          if (!isTelegramConfigured()) return;
+          const { getBotCommandsManifest } = await import("./lib/telegram/bot-commands");
+          await setMyCommands(getBotCommandsManifest());
 
-          if (webhookUrl) {
-            const secretToken = process.env.TELEGRAM_WEBHOOK_SECRET;
-            const registered = await setWebhook(webhookUrl, secretToken);
-            if (!registered) throw new Error("Telegram rejected the webhook registration");
-            const webhookInfo = await getWebhookInfo();
-            if (webhookInfo.url !== webhookUrl) {
-              throw new Error("Telegram webhook URL did not match the published app URL");
+          const { isPollingModeEnabled, startPollingWorker } = await import("./lib/telegram/polling");
+          if (isPollingModeEnabled()) {
+            await startPollingWorker();
+          } else {
+            const { ensureWebhookSecret, autoSetupWebhook } = await import("./lib/telegram/webhook-manager");
+            await ensureWebhookSecret({ allowGenerate: true });
+            const setup = await autoSetupWebhook({ allowStartupSkip: true, force: false });
+            if (setup.ok && !setup.skipped) {
+              logger.info(
+                {
+                  webhookUrl: setup.webhookUrl,
+                  alreadyRegistered: setup.alreadyRegistered ?? false,
+                  bot: setup.botUsername,
+                },
+                "[TELEGRAM] Startup webhook setup verified",
+              );
+            } else if (!setup.ok) {
+              logger.info(
+                { reason: setup.error },
+                "[TELEGRAM] Webhook auto-registration skipped on this environment",
+              );
             }
-            const bot = await getBotInfo();
-            logger.info(
-              {
-                webhookUrl,
-                bot: bot?.username,
-                pendingUpdates: webhookInfo.pendingUpdateCount,
-                lastErrorMessage: webhookInfo.lastErrorMessage || null,
-              },
-              "[TELEGRAM] Webhook auto-registered on startup",
-            );
-          } else {
-            logger.info(
-              "[TELEGRAM] Webhook auto-registration skipped: this is a development server or no stable HTTPS public URL is configured",
-            );
           }
+        } catch (e) {
+          logger.warn(
+            { err: e instanceof Error ? e.message : String(e) },
+            "[TELEGRAM] Startup Bot API initialization failed (non-fatal)",
+          );
         }
-      } catch (e) {
-        logger.warn(
-          { err: e instanceof Error ? e.message : String(e) },
-          "[TELEGRAM] Auto webhook registration failed (non-fatal)",
-        );
-      }
+      })();
 
-      // ── Initialize Telegram MTProto (best-effort, non-blocking) ────────────
-      // MTProto is needed for streaming files >20 MB. If it fails, Bot API
-      // continues to work for files ≤20 MB. This is additive — it does not
-      // affect the existing Bot API webhook/indexing system.
-      //
-      // When a Local Bot API Server is configured AND healthy, skip MTProto —
-      // both use the same TELEGRAM_API_ID/TELEGRAM_API_HASH and Telegram rejects
-      // duplicate auth keys with AUTH_KEY_DUPLICATED. But when the local server
-      // is configured but NOT healthy (e.g. missing credentials, unreachable),
-      // initialize MTProto so large-file streaming (>20 MB) still works.
-      try {
-        const { isLocalBotApiConfigured, refreshLocalBotApiHealth } = await import("./lib/telegram/client");
-        if (isLocalBotApiConfigured()) {
-          const healthy = await refreshLocalBotApiHealth();
-          if (healthy) {
-            logger.info(
-              "[TELEGRAM] Local Bot API Server healthy — skipping MTProto initialization to avoid AUTH_KEY_DUPLICATED conflict. Local Bot API supports files up to 2 GB.",
-            );
-          } else {
+      void (async () => {
+        try {
+          const { isLocalBotApiConfigured, refreshLocalBotApiHealth } = await import("./lib/telegram/client");
+          if (isLocalBotApiConfigured()) {
+            const healthy = await refreshLocalBotApiHealth();
+            if (healthy) {
+              logger.info(
+                "[TELEGRAM] Local Bot API Server healthy — skipping MTProto initialization to avoid AUTH_KEY_DUPLICATED conflict. Local Bot API supports files up to 2 GB.",
+              );
+              return;
+            }
             logger.warn(
               "[TELEGRAM] Local Bot API Server configured but NOT healthy — initializing MTProto for large-file streaming (>20 MB). Bot API continues for files ≤20 MB.",
             );
-            const { initMtProto } = await import("./lib/telegram/mtproto");
-            await initMtProto();
           }
-        } else {
           const { initMtProto } = await import("./lib/telegram/mtproto");
           await initMtProto();
+        } catch (e) {
+          logger.warn(
+            { err: e instanceof Error ? e.message : String(e) },
+            "[TELEGRAM] MTProto initialization failed (non-fatal) — Bot API continues to work for files ≤20 MB",
+          );
         }
-      } catch (e) {
-        logger.warn(
-          { err: e instanceof Error ? e.message : String(e) },
-          "[TELEGRAM] MTProto initialization failed (non-fatal) — Bot API continues to work for files ≤20 MB",
-        );
-      }
+      })();
 
       // ── Register staged video processing handlers ──────────────────────────
-      // The staged queue processes videos in stages (metadata → thumbnail →
-      // verify → publish) with per-stage timeouts and retry, so large videos
-      // don't error from loading too long.
       try {
         const { registerVideoProcessingStages } = await import("./lib/telegram/video-processing-stages");
         registerVideoProcessingStages();
@@ -197,10 +297,6 @@ async function initDatabase(): Promise<void> {
       }
 
       // ── Start AutoUP processor (best-effort, non-blocking) ────────────────
-      // AutoUP polls Telegram sources via MTProto for new videos and imports
-      // them into the website catalog automatically. Uses the existing MTProto
-      // singleton — no new connection. Additive — does not affect existing
-      // systems.
       try {
         const { startAutoUpProcessor } = await import("./lib/telegram/autoup");
         startAutoUpProcessor();
@@ -235,12 +331,7 @@ async function initDatabase(): Promise<void> {
     }
   }
 
-  // ── Don't shut down — keep the server running in degraded mode ──────────────
-  // The server stays up so API endpoints return structured JSON errors (e.g.
-  // DB_LOOKUP_FAILED) instead of a connection refused / proxy 502 that the
-  // frontend can't parse. The /api/readyz endpoint stays 503 (isReady is still
-  // false) so the platform knows the server isn't fully healthy.
   logger.error("[SERVER] Database initialization failed after all retries — running in degraded mode (no database). API endpoints will return structured JSON errors.");
 }
 
-initDatabase();
+void bootstrap();

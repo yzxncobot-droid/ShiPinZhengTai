@@ -341,6 +341,69 @@ describe("Telegram video streaming", () => {
     expect(getBody().toString()).toBe("test");
   });
 
+  it("bounds open-ended Range bytes=0- requests on large files to 8 MiB windows while reporting full total size", async () => {
+    const fileSize = 162_064_199;
+    const expectedEnd = 8 * 1024 * 1024 - 1;
+    mtprotoMocks.isMtProtoReady.mockReturnValue(true);
+    mtprotoMocks.getMtProtoFileStream.mockResolvedValue({
+      fileSize,
+      mimeType: "video/mp4",
+      documentId: "999",
+      dcId: 5,
+      getStats: () => ({
+        dcId: 5,
+        retryCount: 0,
+        downloadedBytes: 4,
+        fileReferenceRecoveryStatus: "not_needed",
+        lastMtprotoErrorType: null,
+      }),
+      chunks: (async function* () { yield Buffer.from([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70]); })(),
+    });
+
+    const { resolveStreamByteRange, streamTelegramVideo } = await import("../streamer");
+    expect(resolveStreamByteRange("bytes=0-", fileSize)).toEqual({ start: 0, end: expectedEnd });
+    expect(resolveStreamByteRange(`bytes=${expectedEnd + 1}-`, fileSize)).toEqual({
+      start: expectedEnd + 1,
+      end: expectedEnd + 8 * 1024 * 1024,
+    });
+
+    const { res, getHeaders } = createMockRes();
+    await streamTelegramVideo({
+      fileId: "test-file-id",
+      videoId: "large-open-range",
+      chatId: "-100123",
+      messageId: "42",
+      mimeType: "video/mp4",
+      res,
+      rangeHeader: "bytes=0-",
+      fileSize,
+    });
+
+    expect(mtprotoMocks.getMtProtoFileStream).toHaveBeenCalledWith("-100123", "42", 0, expectedEnd);
+    expect(res.statusCode).toBe(206);
+    expect(getHeaders()["content-range"]).toBe(`bytes 0-${expectedEnd}/${fileSize}`);
+    expect(getHeaders()["content-length"]).toBe(String(8 * 1024 * 1024));
+  });
+
+  it("caps oversized explicit ranges on Cloud Run (16 MiB) and serverless runtimes (4 MiB)", async () => {
+    const fileSize = 200 * 1024 * 1024;
+    const { resolveStreamByteRange } = await import("../streamer");
+
+    vi.stubEnv("K_SERVICE", "yzu-dev");
+    vi.stubEnv("NETLIFY", "");
+    expect(resolveStreamByteRange("bytes=0-60000000", fileSize)).toEqual({
+      start: 0,
+      end: 16 * 1024 * 1024 - 1,
+    });
+
+    vi.stubEnv("NETLIFY", "true");
+    expect(resolveStreamByteRange("bytes=0-", fileSize)).toEqual({
+      start: 0,
+      end: 4 * 1024 * 1024 - 1,
+    });
+    vi.unstubAllEnvs();
+  });
+
   it("falls back to the Local Bot API if MTProto cannot open a large video", async () => {
     const fileSize = 25 * 1024 * 1024;
     mtprotoMocks.isMtProtoReady.mockReturnValue(true);
@@ -774,3 +837,146 @@ describe("Video streaming MIME metadata", () => {
     expect(getVideoContentType(null)).toBe("application/octet-stream");
   });
 });
+
+describe("MTProto micro-slice cache & background prefetch", () => {
+  it("prefetches 512 KB head and 1 MB tail once and serves subsequent probes from memory without extra RPCs", async () => {
+    const fileSize = 54_000_000;
+    const headBuf = Buffer.alloc(524_288, 0xaa);
+    headBuf.set([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70], 0); // ftyp box
+    const tailBuf = Buffer.alloc(1_048_576, 0xbb);
+    tailBuf.set([0x6d, 0x6f, 0x6f, 0x76], 4); // moov marker
+
+    mtprotoMocks.isMtProtoReady.mockReturnValue(true);
+    mtprotoMocks.getMtProtoFileStream.mockImplementation(async (_chatId: string, _msgId: string, start: number) => ({
+      fileSize,
+      mimeType: "video/mp4",
+      documentId: "doc-prefetch-1",
+      dcId: 5,
+      getStats: () => ({
+        dcId: 5,
+        retryCount: 0,
+        downloadedBytes: start === 0 ? headBuf.length : tailBuf.length,
+        fileReferenceRecoveryStatus: "not_needed",
+        lastMtprotoErrorType: null,
+      }),
+      chunks: (async function* () {
+        yield start === 0 ? headBuf : tailBuf;
+      })(),
+    }));
+
+    const { prefetchTelegramSlices, streamTelegramVideo } = await import("../streamer");
+    prefetchTelegramSlices({
+      videoId: "prefetch-cache-video-1",
+      chatId: "-100555",
+      messageId: "77",
+      fileSize,
+    });
+
+    // Allow microtasks/prefetch promises to resolve
+    await new Promise((r) => setTimeout(r, 25));
+    expect(mtprotoMocks.getMtProtoFileStream).toHaveBeenCalledTimes(2);
+    expect(mtprotoMocks.getMtProtoFileStream).toHaveBeenNthCalledWith(1, "-100555", "77", 0, 524_287);
+    expect(mtprotoMocks.getMtProtoFileStream).toHaveBeenNthCalledWith(2, "-100555", "77", fileSize - 1_048_576, fileSize - 1);
+
+    // Subsequent browser head + tail moov probes should hit cache with ZERO additional MTProto RPC calls
+    const headReq = createMockRes();
+    await streamTelegramVideo({
+      fileId: "f-pref",
+      videoId: "prefetch-cache-video-1",
+      chatId: "-100555",
+      messageId: "77",
+      mimeType: "video/mp4",
+      fileSize,
+      rangeHeader: "bytes=0-31",
+      res: headReq.res,
+    });
+    expect(headReq.res.statusCode).toBe(206);
+    expect(headReq.getBody().equals(headBuf.subarray(0, 32))).toBe(true);
+
+    const tailStart = fileSize - 250_000;
+    const tailReq = createMockRes();
+    await streamTelegramVideo({
+      fileId: "f-pref",
+      videoId: "prefetch-cache-video-1",
+      chatId: "-100555",
+      messageId: "77",
+      mimeType: "video/mp4",
+      fileSize,
+      rangeHeader: `bytes=${tailStart}-${fileSize - 1}`,
+      res: tailReq.res,
+    });
+    expect(tailReq.res.statusCode).toBe(206);
+    expect(tailReq.getHeaders()["content-range"]).toBe(`bytes ${tailStart}-${fileSize - 1}/${fileSize}`);
+    expect(tailReq.getBody().length).toBe(250_000);
+    expect(mtprotoMocks.getMtProtoFileStream).toHaveBeenCalledTimes(2);
+  });
+
+  it("stops before MTProto continuation RPC when client aborts after cached head prefix probe", async () => {
+    const fileSize = 20_000_000;
+    const headBuf = Buffer.alloc(524_288, 0xcc);
+    headBuf.set([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70], 0);
+
+    mtprotoMocks.isMtProtoReady.mockReturnValue(true);
+    mtprotoMocks.getMtProtoFileStream.mockImplementation(async () => ({
+      fileSize,
+      mimeType: "video/mp4",
+      documentId: "doc-abort-1",
+      dcId: 5,
+      getStats: () => ({
+        dcId: 5,
+        retryCount: 0,
+        downloadedBytes: headBuf.length,
+        fileReferenceRecoveryStatus: "not_needed",
+        lastMtprotoErrorType: null,
+      }),
+      chunks: (async function* () {
+        yield headBuf;
+      })(),
+    }));
+
+    const { prefetchTelegramSlices, streamTelegramVideo } = await import("../streamer");
+    prefetchTelegramSlices({
+      videoId: "head-prefix-abort-video-2",
+      chatId: "-100556",
+      messageId: "88",
+      fileSize,
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    const rpcCountAfterPrefetch = mtprotoMocks.getMtProtoFileStream.mock.calls.length;
+
+    const listeners: Record<string, Array<() => void>> = {};
+    const { res, getBody } = createMockRes();
+    res.on = (ev: string, cb: () => void) => {
+      (listeners[ev] ??= []).push(cb);
+      return res;
+    };
+    res.off = (ev: string, cb: () => void) => {
+      listeners[ev] = (listeners[ev] ?? []).filter((fn) => fn !== cb);
+      return res;
+    };
+    const origWrite = res.write.bind(res);
+    res.write = (chunk: Buffer | Uint8Array) => {
+      const ok = origWrite(chunk);
+      // Simulate browser aborting non-faststart bytes=0- probe right after ftyp prefix arrives
+      for (const cb of [...(listeners.close ?? [])]) cb();
+      return ok;
+    };
+
+    await streamTelegramVideo({
+      fileId: "f-abort",
+      videoId: "head-prefix-abort-video-2",
+      chatId: "-100556",
+      messageId: "88",
+      mimeType: "video/mp4",
+      fileSize,
+      rangeHeader: "bytes=0-",
+      res,
+    });
+
+    expect(res.statusCode).toBe(206);
+    expect(getBody().length).toBe(headBuf.length);
+    // Continuation stream (offset 524288) must NOT be opened after client disconnected
+    expect(mtprotoMocks.getMtProtoFileStream).toHaveBeenCalledTimes(rpcCountAfterPrefetch);
+  });
+});
+

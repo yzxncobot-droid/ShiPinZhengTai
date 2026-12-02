@@ -52,3 +52,11 @@ Thumbs.db
 telegram-session.json
 /data/telegram-session.json
 *.telegram-session
+
+# Local env & temporary tooling artifacts
+.env
+.env.local
+.env.*.local
+.aistudio/
+.playwright-cli/
+

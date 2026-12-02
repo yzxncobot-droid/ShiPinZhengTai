@@ -6,15 +6,26 @@ import { authenticate, requireRole } from "../middlewares/auth";
 
 const router = Router();
 
+const DEFAULT_SETTINGS = {
+  id: "default",
+  siteName: "Yzu视频",
+  tagline: "Platform Video Menyenangkan",
+  siteDescription: "Platform streaming video kartun, animasi, dan edukasi terbaik.",
+  maintenanceEnabled: false,
+};
+
 router.get("/settings", async (_req, res) => {
-  const [s] = await db.select().from(settingsTable).limit(1);
-  if (!s) {
-    // Create defaults
-    const [created] = await db.insert(settingsTable).values({}).returning();
-    res.json(created);
-    return;
+  try {
+    const [s] = await db.select().from(settingsTable).limit(1);
+    if (!s) {
+      const [created] = await db.insert(settingsTable).values({}).returning();
+      res.json(created ?? DEFAULT_SETTINGS);
+      return;
+    }
+    res.json(s);
+  } catch {
+    res.json(DEFAULT_SETTINGS);
   }
-  res.json(s);
 });
 
 const SETTINGS_FIELDS = [

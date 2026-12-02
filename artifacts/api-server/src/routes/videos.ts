@@ -15,6 +15,15 @@ import { authenticate, optionalAuth, requireRole } from "../middlewares/auth";
 import { incrementVideoViews, resetVideoViewBuffer, invalidateCache, keys, TTL } from "../lib/redis";
 import { logger } from "../lib/logger";
 import { normalizeUploaderType, resolveStorageType } from "../lib/storage";
+import {
+  isValidUuid,
+  parseDiagnosticRange,
+  runVideoStreamDiagnostic,
+  sanitizeDiagnosticErrorMessage,
+} from "../lib/video-stream-diagnostic";
+import { createStreamTicket } from "../lib/telegram/stream-tickets";
+import { prefetchTelegramSlices } from "../lib/telegram/streamer";
+import { isMtProtoConfigured, isMtProtoReady } from "../lib/telegram/mtproto";
 
 const router = Router();
 
@@ -144,7 +153,7 @@ function normalizeVisibility(body: any): Record<string, any> {
 router.get("/videos", optionalAuth, async (req, res) => {
   try {
     const {
-      search, categoryId, visibility, type, isFeatured, displayOn,
+      search, categoryId, visibility, type, status, creatorId, isFeatured, displayOn,
       page = "1", limit = "20", sort = "createdAt", order = "desc",
     } = req.query as Record<string, string>;
 
@@ -160,6 +169,13 @@ router.get("/videos", optionalAuth, async (req, res) => {
     if (!isStaff) {
       conditions.push(eq(videosTable.status, "published"));
       conditions.push(ne(videosTable.visibility, "hidden_bundle"));
+    } else {
+      if (status && ["published", "draft", "hidden", "scheduled"].includes(status)) {
+        conditions.push(eq(videosTable.status, status as any));
+      }
+      if (creatorId && isValidUuid(creatorId)) {
+        conditions.push(eq(videosTable.creatorId, creatorId));
+      }
     }
 
     // Exclude telegram-sourced videos that are NOT completed/active.
@@ -172,15 +188,18 @@ router.get("/videos", optionalAuth, async (req, res) => {
     );
 
     if (search) conditions.push(ilike(videosTable.title, `%${search}%`));
-    if (categoryId) conditions.push(eq(videosTable.categoryId, categoryId));
+    if (categoryId && isValidUuid(categoryId)) conditions.push(eq(videosTable.categoryId, categoryId));
     if (displayOn && displayOn !== "all") conditions.push(eq(videosTable.displayOn, displayOn));
-    if (visibility) conditions.push(eq(videosTable.visibility, visibility as any));
-    if (type) conditions.push(eq(videosTable.type, type as any));
+    if (visibility && ["public", "premium", "hidden_bundle"].includes(visibility)) {
+      conditions.push(eq(videosTable.visibility, visibility as any));
+    }
+    if (type && ["free", "premium"].includes(type)) conditions.push(eq(videosTable.type, type as any));
     if (isFeatured === "true") conditions.push(eq(videosTable.isFeatured, true));
 
     const where = and(...conditions);
 
-    const [{ total }] = await db.select({ total: count() }).from(videosTable).where(where);
+    const [countRow] = await db.select({ total: count() }).from(videosTable).where(where);
+    const total = Number(countRow?.total ?? 0);
 
     // Map friendly sort names to actual columns
     const sortColMap: Record<string, any> = {
@@ -202,7 +221,7 @@ router.get("/videos", optionalAuth, async (req, res) => {
       .offset(offset);
 
     const data = await Promise.all(rows.map((v: any) => formatVideo(v, userId)));
-    res.json({ data, total: Number(total), page: pageNum, limit: limitNum });
+    res.json({ data, total, page: pageNum, limit: limitNum });
   } catch (err) {
     logger.error({ err }, "GET /videos failed");
     res.json({ data: [], total: 0, page: 1, limit: 20 });
@@ -235,9 +254,66 @@ router.get("/videos/featured", optionalAuth, async (req, res) => {
   }
 });
 
+// ── GET /videos/:id/related ───────────────────────────────────────────────────
+router.get("/videos/:id/related", optionalAuth, async (req, res) => {
+  try {
+    const id = req.params.id as string;
+    const userId = req.user?.userId;
+    if (!isValidUuid(id)) {
+      res.json([]);
+      return;
+    }
+
+    const [current] = await db.select({ id: videosTable.id, categoryId: videosTable.categoryId })
+      .from(videosTable)
+      .where(and(eq(videosTable.id, id), isNull(videosTable.deletedAt)))
+      .limit(1);
+
+    const conditions: any[] = [
+      isNull(videosTable.deletedAt),
+      eq(videosTable.status, "published"),
+      ne(videosTable.visibility, "hidden_bundle"),
+      ne(videosTable.id, id),
+      sql`(${videosTable.videoSourceType} != 'telegram' OR ${videosTable.telegramVideoId} IS NULL OR EXISTS (
+        SELECT 1 FROM ${telegramVideosTable} WHERE ${telegramVideosTable.id} = ${videosTable.telegramVideoId}
+        AND ${telegramVideosTable.status} IN ('completed', 'active')
+      ))`,
+    ];
+
+    const sameCategoryRows = current?.categoryId
+      ? await db.select().from(videosTable)
+          .where(and(...conditions, eq(videosTable.categoryId, current.categoryId)))
+          .orderBy(desc(videosTable.views), desc(videosTable.createdAt))
+          .limit(8)
+      : [];
+
+    let rows = sameCategoryRows;
+    if (rows.length < 8) {
+      const existingIds = new Set(rows.map((r: any) => r.id));
+      const fallbackRows = await db.select().from(videosTable)
+        .where(and(...conditions))
+        .orderBy(desc(videosTable.createdAt))
+        .limit(12);
+      for (const item of fallbackRows) {
+        if (!existingIds.has(item.id) && rows.length < 8) {
+          rows.push(item);
+          existingIds.add(item.id);
+        }
+      }
+    }
+
+    const data = await Promise.all(rows.map((v: any) => formatVideo(v, userId)));
+    res.json(data);
+  } catch (err) {
+    logger.error({ err }, "GET /videos/:id/related failed");
+    res.json([]);
+  }
+});
+
 // ── GET /videos/:id ───────────────────────────────────────────────────────────
 router.get("/videos/:id", optionalAuth, async (req, res) => {
   const id = req.params.id as string;
+  if (!isValidUuid(id)) { res.status(404).json({ error: "Not found" }); return; }
   const userId = req.user?.userId;
 
   const [video] = await db.select().from(videosTable)
@@ -268,12 +344,284 @@ router.get("/videos/:id", optionalAuth, async (req, res) => {
   const hasAccess = await checkAccess(userId, video);
   const formatted = await formatVideo(video, userId);
 
-  res.json({ ...formatted, hasAccess });
+  let streamTicket: string | null = null;
+  let streamUrl: string | null = null;
+  if (hasAccess) {
+    const urlMatch = video.videoUrl?.match(/\/api\/(?:telegram-videos\/([0-9a-f-]+)\/stream|telegram\/stream\/([0-9a-f-]+))/i);
+    const resolvedTgId = video.telegramVideoId || urlMatch?.[1] || urlMatch?.[2] || null;
+    if (resolvedTgId && (video.videoSourceType === "telegram" || !!urlMatch)) {
+      const [tgRow] = await db.select({
+        id: telegramVideosTable.id,
+        chatId: telegramVideosTable.telegramChatId,
+        messageId: telegramVideosTable.telegramMessageId,
+        fileId: telegramVideosTable.telegramFileId,
+        fileSize: telegramVideosTable.fileSize,
+        status: telegramVideosTable.status,
+        sourceEnabled: telegramSourcesTable.enabled,
+      }).from(telegramVideosTable)
+        .innerJoin(telegramSourcesTable, eq(telegramVideosTable.telegramSourceId, telegramSourcesTable.id))
+        .where(eq(telegramVideosTable.id, resolvedTgId))
+        .limit(1);
+
+      if (
+        tgRow &&
+        tgRow.sourceEnabled &&
+        tgRow.status !== "error" &&
+        tgRow.status !== "unavailable" &&
+        (isStaff || TELEGRAM_VIDEO_PUBLIC_STATUSES.includes(tgRow.status as any)) &&
+        (tgRow.fileId || isMtProtoConfigured() || isMtProtoReady())
+      ) {
+        const issued = createStreamTicket(tgRow.id, userId ?? "guest");
+        streamTicket = issued.ticket;
+        streamUrl = `/api/telegram-videos/${tgRow.id}/stream?ticket=${encodeURIComponent(issued.ticket)}`;
+        prefetchTelegramSlices({
+          videoId: tgRow.id,
+          chatId: tgRow.chatId,
+          messageId: tgRow.messageId,
+          fileSize: tgRow.fileSize ?? null,
+        });
+      }
+    }
+  }
+
+  res.json({ ...formatted, hasAccess, streamTicket, streamUrl });
+});
+
+// ── GET /videos/:id/playback-info — lightweight source verification ──────────
+router.get("/videos/:id/playback-info", optionalAuth, async (req, res) => {
+  try {
+    const id = req.params.id as string;
+    if (!isValidUuid(id)) { res.status(404).json({ error: "Not found" }); return; }
+    const userId = req.user?.userId;
+
+    const [video] = await db.select().from(videosTable)
+      .where(and(eq(videosTable.id, id), isNull(videosTable.deletedAt))).limit(1);
+    if (!video) { res.status(404).json({ error: "Not found" }); return; }
+
+    const isStaff = req.user && ["admin", "owner"].includes(req.user.role);
+    const isCreator = userId === video.creatorId;
+    if (!isStaff && !isCreator && video.status !== "published") {
+      res.status(404).json({ error: "Not found" }); return;
+    }
+
+    const hasAccess = await checkAccess(userId, video);
+    if (!hasAccess) {
+      res.status(403).json({ available: false, reason: "access_denied", message: "Akses premium diperlukan." });
+      return;
+    }
+
+    const urlMatch = video.videoUrl?.match(/\/api\/(?:telegram-videos\/([0-9a-f-]+)\/stream|telegram\/stream\/([0-9a-f-]+))/i);
+    const resolvedTgId = video.telegramVideoId || urlMatch?.[1] || urlMatch?.[2] || null;
+    const isTelegram = video.videoSourceType === "telegram" || !!resolvedTgId;
+
+    if (isTelegram) {
+      if (!resolvedTgId) {
+        res.json({
+          available: false,
+          sourceType: "telegram",
+          reason: "missing_telegram_id",
+          message: "Referensi video Telegram tidak ditemukan pada rekaman ini.",
+        });
+        return;
+      }
+
+      const [tgRow] = await db.select({
+        video: telegramVideosTable,
+        sourceEnabled: telegramSourcesTable.enabled,
+      }).from(telegramVideosTable)
+        .innerJoin(telegramSourcesTable, eq(telegramVideosTable.telegramSourceId, telegramSourcesTable.id))
+        .where(eq(telegramVideosTable.id, resolvedTgId))
+        .limit(1);
+
+      if (!tgRow) {
+        res.json({
+          available: false,
+          sourceType: "telegram",
+          telegramVideoId: resolvedTgId,
+          reason: "orphaned_telegram_reference",
+          message: "Sumber video Telegram sudah dihapus atau tidak ditemukan di database.",
+        });
+        return;
+      }
+      if (!tgRow.sourceEnabled) {
+        res.json({
+          available: false,
+          sourceType: "telegram",
+          telegramVideoId: resolvedTgId,
+          reason: "source_disabled",
+          message: "Channel/Group sumber Telegram video ini sedang dinonaktifkan.",
+        });
+        return;
+      }
+      if (!isStaff && !TELEGRAM_VIDEO_PUBLIC_STATUSES.includes(tgRow.video.status as any)) {
+        res.json({
+          available: false,
+          sourceType: "telegram",
+          telegramVideoId: resolvedTgId,
+          reason: "not_ready",
+          message: `Video Telegram belum siap diputar (status: ${tgRow.video.status}).`,
+        });
+        return;
+      }
+      if (tgRow.video.status === "error" || tgRow.video.status === "unavailable") {
+        res.json({
+          available: false,
+          sourceType: "telegram",
+          telegramVideoId: resolvedTgId,
+          reason: "unavailable",
+          message: "File video Telegram sedang tidak tersedia.",
+        });
+        return;
+      }
+
+      const mimeType = tgRow.video.mimeType || "video/mp4";
+      const isHls = mimeType === "application/vnd.apple.mpegurl" || mimeType === "application/x-mpegurl";
+      res.json({
+        available: true,
+        sourceType: "telegram",
+        telegramVideoId: resolvedTgId,
+        requiresStreamTicket: true,
+        isHls,
+        mimeType,
+        fileSize: tgRow.video.fileSize ?? null,
+        supportsRange: true,
+      });
+      return;
+    }
+
+    // External or uploaded storage URL
+    const directUrl = video.videoUrl?.trim() || "";
+    if (!directUrl) {
+      res.json({
+        available: false,
+        sourceType: video.videoSourceType || "external",
+        reason: "empty_url",
+        message: "URL video tidak tersedia di database.",
+      });
+      return;
+    }
+
+    const looksLikeHls = /\.m3u8(\?|$)/i.test(directUrl);
+    if (directUrl.startsWith("http://") || directUrl.startsWith("https://")) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 5_000);
+      try {
+        let probeRes = await fetch(directUrl, {
+          method: "HEAD",
+          redirect: "follow",
+          signal: controller.signal,
+        });
+        if (probeRes.status === 405 || probeRes.status === 501) {
+          probeRes = await fetch(directUrl, {
+            method: "GET",
+            headers: { Range: "bytes=0-63" },
+            redirect: "follow",
+            signal: controller.signal,
+          });
+          await probeRes.body?.cancel().catch(() => {});
+        }
+        const contentType = probeRes.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() || null;
+        const acceptRanges = probeRes.headers.get("accept-ranges") || null;
+        const contentLength = probeRes.headers.get("content-length");
+
+        if (probeRes.status === 404 || probeRes.status === 410) {
+          res.json({
+            available: false,
+            sourceType: video.videoSourceType || "external",
+            reason: "upstream_not_found",
+            upstreamStatus: probeRes.status,
+            message: "File video tidak ditemukan di storage/CDN (HTTP " + probeRes.status + ").",
+          });
+          return;
+        }
+        if (probeRes.status === 401 || probeRes.status === 403) {
+          res.json({
+            available: false,
+            sourceType: video.videoSourceType || "external",
+            reason: "upstream_unauthorized",
+            upstreamStatus: probeRes.status,
+            message: "URL storage kedaluwarsa atau akses ditolak (HTTP " + probeRes.status + ").",
+          });
+          return;
+        }
+        if (contentType && (contentType.startsWith("text/html") || contentType === "application/json")) {
+          res.json({
+            available: false,
+            sourceType: video.videoSourceType || "external",
+            reason: "non_media_response",
+            contentType,
+            message: "Server sumber mengembalikan halaman HTML/JSON, bukan stream media video.",
+          });
+          return;
+        }
+        res.json({
+          available: true,
+          sourceType: video.videoSourceType || "external",
+          requiresStreamTicket: false,
+          isHls: looksLikeHls || contentType === "application/vnd.apple.mpegurl" || contentType === "application/x-mpegurl",
+          mimeType: contentType,
+          fileSize: contentLength ? Number(contentLength) : null,
+          supportsRange: acceptRanges === "bytes" || probeRes.status === 206,
+        });
+        return;
+      } catch {
+        // Remote host timed out or rejected probe — let browser player attempt direct load
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+
+    res.json({
+      available: true,
+      sourceType: video.videoSourceType || "external",
+      requiresStreamTicket: false,
+      isHls: looksLikeHls,
+      mimeType: looksLikeHls ? "application/vnd.apple.mpegurl" : "video/mp4",
+      supportsRange: true,
+    });
+  } catch (err) {
+    logger.error({ err }, "GET /videos/:id/playback-info failed");
+    res.status(500).json({ error: "Failed to inspect video playback info" });
+  }
+});
+
+// ── GET /videos/:id/stream-diagnostic — inspect HTTP Range, headers & MP4 bytes ─
+router.get("/videos/:id/stream-diagnostic", authenticate, requireRole("admin", "owner"), async (req, res) => {
+  const id = req.params.id as string;
+  if (!isValidUuid(id)) {
+    res.status(400).json({ error: "ID video tidak valid" });
+    return;
+  }
+
+  const rawRange = typeof req.query.range === "string" ? req.query.range : undefined;
+  const rawMaxBytes = typeof req.query.maxBytes === "string" ? req.query.maxBytes : undefined;
+  const parsed = parseDiagnosticRange(rawRange, rawMaxBytes);
+  if (!parsed.ok) {
+    res.status(400).json({ error: parsed.error });
+    return;
+  }
+
+  try {
+    const result = await runVideoStreamDiagnostic({
+      videoId: id,
+      range: parsed.range,
+    });
+    if (!result.found) {
+      res.status(404).json({ error: "Video tidak ditemukan" });
+      return;
+    }
+    res.status(200).json(result);
+  } catch (err) {
+    const message = sanitizeDiagnosticErrorMessage(err, "Gagal menjalankan diagnostik stream video");
+    logger.error({ videoId: id, err: message }, "GET /videos/:id/stream-diagnostic failed");
+    res.status(502).json({ error: message });
+  }
 });
 
 // ── POST /videos/:id/view — record a view ─────────────────────────────────────
 router.post("/videos/:id/view", optionalAuth, async (req, res) => {
   const id = req.params.id as string;
+  if (!isValidUuid(id)) { res.status(404).json({ error: "Not found" }); return; }
   const userId = req.user?.userId;
 
   const [video] = await db.select({ id: videosTable.id, visibility: videosTable.visibility })
@@ -542,6 +890,7 @@ router.post("/videos", authenticate, requireRole("admin", "owner"), async (req, 
 // ── PATCH /videos/:id — update video ─────────────────────────────────────────
 router.patch("/videos/:id", authenticate, requireRole("admin", "owner"), async (req, res) => {
   const id = req.params.id as string;
+  if (!isValidUuid(id)) { res.status(404).json({ error: "Video tidak ditemukan" }); return; }
   const userId = req.user!.userId;
 
   try {
@@ -607,6 +956,7 @@ router.patch("/videos/:id", authenticate, requireRole("admin", "owner"), async (
 // ── DELETE /videos/:id (soft delete) ─────────────────────────────────────────
 router.delete("/videos/:id", authenticate, requireRole("admin", "owner"), async (req, res) => {
   const id = req.params.id as string;
+  if (!isValidUuid(id)) { res.status(404).json({ error: "Video tidak ditemukan" }); return; }
   await db.update(videosTable).set({ deletedAt: new Date(), updatedAt: new Date() }).where(eq(videosTable.id, id));
   await invalidateCache(keys.analytics("overview")).catch(() => {});
   res.json({ message: "Deleted" });
@@ -615,11 +965,13 @@ router.delete("/videos/:id", authenticate, requireRole("admin", "owner"), async 
 // ── POST /videos/:id/like ─────────────────────────────────────────────────────
 router.post("/videos/:id/like", authenticate, async (req, res) => {
   const id = req.params.id as string;
+  if (!isValidUuid(id)) { res.status(404).json({ error: "Not found" }); return; }
   const userId = req.user!.userId;
 
   // Fetch video to get creatorId for gamification (creator achievement check)
   const [video] = await db.select({ id: videosTable.id, creatorId: videosTable.creatorId })
     .from(videosTable).where(eq(videosTable.id, id)).limit(1);
+  if (!video) { res.status(404).json({ error: "Not found" }); return; }
 
   try {
     await db.insert(likesTable).values({ videoId: id, userId });
@@ -657,6 +1009,7 @@ router.post("/videos/:id/like", authenticate, async (req, res) => {
 //
 router.post("/videos/:id/purchase", authenticate, async (req, res) => {
   const id = req.params.id as string;
+  if (!isValidUuid(id)) { res.status(404).json({ error: "Not found" }); return; }
   const userId = req.user!.userId;
 
   const [video] = await db.select().from(videosTable)
@@ -854,6 +1207,7 @@ router.post("/videos/:id/purchase", authenticate, async (req, res) => {
 // ── GET /videos/:id/comments ──────────────────────────────────────────────────
 router.get("/videos/:id/comments", async (req, res) => {
   const id = req.params.id as string;
+  if (!isValidUuid(id)) { res.json({ data: [], total: 0 }); return; }
   const rows = await db.select().from(commentsTable)
     .where(eq(commentsTable.videoId, id))
     .orderBy(desc(commentsTable.createdAt))
@@ -866,12 +1220,13 @@ router.get("/videos/:id/comments", async (req, res) => {
     return { ...c, user };
   }));
 
-  res.json(data);
+  res.json({ data, total: data.length });
 });
 
 // ── POST /videos/:id/comments ─────────────────────────────────────────────────
 router.post("/videos/:id/comments", authenticate, async (req, res) => {
   const id = req.params.id as string;
+  if (!isValidUuid(id)) { res.status(404).json({ error: "Not found" }); return; }
   const userId = req.user!.userId;
   const { content } = req.body;
   if (!content?.trim()) { res.status(400).json({ error: "Content required" }); return; }
@@ -893,6 +1248,7 @@ router.post("/videos/:id/comments", authenticate, async (req, res) => {
 // ── DELETE /videos/:id/comments/:commentId ────────────────────────────────────
 router.delete("/videos/:id/comments/:commentId", authenticate, async (req, res) => {
   const commentId = req.params.commentId as string;
+  if (!isValidUuid(commentId)) { res.status(404).json({ error: "Not found" }); return; }
   const userId = req.user!.userId;
   const role = req.user!.role;
 

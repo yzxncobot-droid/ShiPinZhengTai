@@ -10,111 +10,274 @@
  * No existing route is modified or replaced.
  */
 import { Router, type Request, type Response, type NextFunction } from "express";
+import { z } from "zod/v4";
 import { db } from "@workspace/db";
 import {
   telegramSourcesTable, telegramVideosTable, telegramSyncLogsTable,
-  telegramImportLogsTable, usersTable, userSubscriptionsTable,
+  telegramImportLogsTable, telegramWebhookUpdatesTable, auditLogsTable,
+  usersTable, userSubscriptionsTable,
+  videosTable, videoPurchasesTable, bundlePurchasesTable, bundleVideosTable,
+  customRolesTable, userCustomRolesTable,
+  legacyToVisibility,
 } from "@workspace/db";
-import { eq, and, desc, ilike, sql, inArray } from "drizzle-orm";
+import { eq, and, desc, ilike, sql, inArray, isNull, or, gte } from "drizzle-orm";
 import { TELEGRAM_VIDEO_PUBLIC_STATUSES } from "@workspace/db";
 import { authenticate, optionalAuth, requireRole } from "../middlewares/auth";
+import { telegramWebhookRateLimit, ownerTelegramRateLimit } from "../middlewares/rate-limit";
 import { logger } from "../lib/logger";
 import {
   isTelegramConfigured, isLocalBotApiConfigured, checkLocalBotApiHealth,
-  refreshLocalBotApiHealth,
+  refreshLocalBotApiHealth, sanitizeError,
   testConnection, getBotInfo, testBotApi, getFileInfo, getFileUrl,
-  setWebhook, getWebhookInfo, deleteWebhook,
+  getWebhookInfo, deleteWebhook,
 } from "../lib/telegram/client";
+import { resolveTelegramWebhookUrl } from "../lib/telegram/webhook-url";
+import { verifyWebhookSecret } from "../lib/telegram/webhook-crypto";
 import {
-  normalizeTelegramWebhookEndpoint,
-  resolveTelegramWebhookUrl,
-} from "../lib/telegram/webhook-url";
+  getActiveWebhookSecretForVerification,
+  recordWebhookVerificationResult,
+  getIntegrationStatus,
+  autoSetupWebhook,
+  regenerateWebhookSecret,
+  disconnectTelegramIntegration,
+  runIntegrationConnectionTest,
+} from "../lib/telegram/webhook-manager";
+import { getPollingStatus } from "../lib/telegram/polling";
 import {
   processIncomingUpdate, startQueueProcessor, getQueueStats,
   retryImportLog, syncSource, getTelegramErrorDiagnostics,
 } from "../lib/telegram/indexer";
-import { getVideoContentType, streamTelegramVideo } from "../lib/telegram/streamer";
+import { getVideoContentType, parseRange, streamTelegramVideo, prefetchTelegramSlices } from "../lib/telegram/streamer";
 import { enqueueStream, getStreamQueueStats } from "../lib/telegram/stream-queue";
 import { getQueueStats as getVideoQueueStats, getAllProgress as getVideoQueueProgress } from "../lib/telegram/video-processing-queue";
 import { createStreamTicket, verifyStreamTicket } from "../lib/telegram/stream-tickets";
 import {
   isMtProtoConfigured, isMtProtoReady, getMtProtoStatus, initMtProto,
-  markMtProtoSkipped,
+  markMtProtoSkipped, testMtProtoConnection, reconnectMtProto,
 } from "../lib/telegram/mtproto";
+import {
+  getRecentStreamDiagnostics,
+  getStreamDiagnosticsSummary,
+  getStreamingRuntimeCompatibility,
+  isServerlessRuntime,
+} from "../lib/telegram/stream-diagnostics";
+import {
+  isValidUuid,
+  parseDiagnosticRange,
+  runVideoStreamDiagnostic,
+  sanitizeDiagnosticErrorMessage,
+} from "../lib/video-stream-diagnostic";
 
 const router = Router();
 
-// Start the import queue processor when the module loads.
-startQueueProcessor();
+// Start persistent background workers and eager MTProto boot ONLY outside serverless runtimes
+// so Lambda/Netlify cold starts are not cluttered with background intervals; on-demand
+// `ensureMtProtoReady()` connects cleanly inside stream requests if MTProto is needed.
+if (!isServerlessRuntime()) {
+  startQueueProcessor();
 
-// Initialize MTProto client (best-effort, non-blocking). If it fails, Bot API
-// continues to work for files ≤20 MB. MTProto is needed for files >20 MB.
-//
-// When a Local Bot API Server is configured AND healthy, skip MTProto — both
-// use the same TELEGRAM_API_ID/TELEGRAM_API_HASH and Telegram rejects duplicate
-// auth keys with AUTH_KEY_DUPLICATED. But when the local server is configured
-// but NOT healthy (unreachable, missing credentials), initialize MTProto so
-// large-file streaming (>20 MB) still works. The health check is async, so
-// this runs as an IIFE; until it resolves, isMtProtoReady() returns false.
-if (isLocalBotApiConfigured()) {
-  (async () => {
-    const healthy = await refreshLocalBotApiHealth();
-    if (healthy) {
-      logger.info(
-        "[TELEGRAM] Local Bot API Server healthy — skipping MTProto initialization to avoid AUTH_KEY_DUPLICATED conflict. Local Bot API supports files up to 2 GB.",
-      );
-      markMtProtoSkipped();
-    } else {
-      logger.warn(
-        "[TELEGRAM] Local Bot API Server configured but NOT healthy — initializing MTProto for large-file streaming (>20 MB).",
-      );
-      initMtProto().catch((err) => {
-        logger.warn(
-          { err: err instanceof Error ? err.message : String(err) },
-          "[TELEGRAM] MTProto initialization failed (non-fatal) — Bot API continues to work for files ≤20 MB",
+  if (isLocalBotApiConfigured()) {
+    (async () => {
+      const healthy = await refreshLocalBotApiHealth();
+      if (healthy) {
+        logger.info(
+          "[TELEGRAM] Local Bot API Server healthy — skipping MTProto initialization to avoid AUTH_KEY_DUPLICATED conflict. Local Bot API supports files up to 2 GB.",
         );
-      });
-    }
-  })();
-} else {
-  initMtProto().catch((err) => {
-    logger.warn(
-      { err: err instanceof Error ? err.message : String(err) },
-      "[TELEGRAM] MTProto initialization failed (non-fatal) — Bot API continues to work",
-    );
-  });
+        markMtProtoSkipped();
+      } else {
+        logger.warn(
+          "[TELEGRAM] Local Bot API Server configured but NOT healthy — initializing MTProto for large-file streaming (>20 MB).",
+        );
+        initMtProto().catch((err) => {
+          logger.warn(
+            { err: err instanceof Error ? err.message : String(err) },
+            "[TELEGRAM] MTProto initialization failed (non-fatal) — Bot API continues to work for files ≤20 MB",
+          );
+        });
+      }
+    })();
+  } else {
+    initMtProto().catch((err) => {
+      logger.warn(
+        { err: err instanceof Error ? err.message : String(err) },
+        "[TELEGRAM] MTProto initialization failed (non-fatal) — Bot API continues to work",
+      );
+    });
+  }
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
 /**
- * Check if a user has access to a premium Telegram video.
- * Reuses the existing subscription system — does NOT bypass premium.
- * Free videos are accessible to any authenticated user.
+ * Check if a user (or guest when undefined) has access to a Telegram video.
+ * Reuses the catalog visibility, individual purchase, bundle purchase, custom role,
+ * and subscription rules so /videos/:id, /telegram-videos/:id, and /stream stay consistent.
  */
-async function checkTelegramVideoAccess(
+export async function checkTelegramVideoAccess(
   userId: string | undefined,
   video: any,
 ): Promise<boolean> {
-  if (!video.isPremium) return true;
-  if (!userId) return false;
+  if (userId) {
+    const [user] = await db.select({ role: usersTable.role, isBanned: usersTable.isBanned })
+      .from(usersTable).where(eq(usersTable.id, userId)).limit(1);
+    if (!user || user.isBanned) return false;
+    if (user.role === "admin" || user.role === "owner") return true;
 
-  const [user] = await db.select({ role: usersTable.role })
-    .from(usersTable).where(eq(usersTable.id, userId)).limit(1);
-  if (!user) return false;
-  if (user.role === "admin" || user.role === "owner") return true;
+    const rolePerms = await db
+      .select({ perm: customRolesTable.permVideoFullAccess })
+      .from(userCustomRolesTable)
+      .innerJoin(customRolesTable, eq(userCustomRolesTable.roleId, customRolesTable.id))
+      .where(and(
+        eq(userCustomRolesTable.userId, userId),
+        eq(customRolesTable.isActive, true),
+      ));
+    if (rolePerms.some((r: any) => r.perm === true)) return true;
+  }
 
-  const now = new Date();
-  const [sub] = await db.select()
-    .from(userSubscriptionsTable)
+  let hasActiveSubscription: boolean | null = null;
+  const checkSubscription = async (): Promise<boolean> => {
+    if (!userId) return false;
+    if (hasActiveSubscription !== null) return hasActiveSubscription;
+    const now = new Date();
+    const [sub] = await db.select({ id: userSubscriptionsTable.id })
+      .from(userSubscriptionsTable)
+      .where(and(
+        eq(userSubscriptionsTable.userId, userId),
+        eq(userSubscriptionsTable.isActive, true),
+        gte(userSubscriptionsTable.endDate, now),
+      ))
+      .limit(1);
+    hasActiveSubscription = !!sub;
+    return hasActiveSubscription;
+  };
+
+  // Enforce catalog visibility/purchase/bundle rules when linked from `videos`.
+  const streamSuffix = `/api/telegram-videos/${video.id}/stream`;
+  const streamAliasSuffix = `/api/telegram/stream/${video.id}`;
+  const linkedCatalogVideos = await db
+    .select({
+      id: videosTable.id,
+      creatorId: videosTable.creatorId,
+      status: videosTable.status,
+      visibility: videosTable.visibility,
+      type: videosTable.type,
+      bundleExclusive: videosTable.bundleExclusive,
+      price: videosTable.price,
+    })
+    .from(videosTable)
     .where(and(
-      eq(userSubscriptionsTable.userId, userId),
-      eq(userSubscriptionsTable.isActive, true),
-      sql`${userSubscriptionsTable.endDate} >= ${now}`,
+      isNull(videosTable.deletedAt),
+      or(
+        eq(videosTable.telegramVideoId, video.id),
+        eq(videosTable.videoUrl, streamSuffix),
+        eq(videosTable.videoUrl, streamAliasSuffix),
+      ),
+    ));
+
+  if (linkedCatalogVideos.length > 0) {
+    for (const cv of linkedCatalogVideos) {
+      if (userId && cv.creatorId === userId) return true;
+      if (cv.status !== "published") continue;
+
+      const vis = cv.visibility ?? legacyToVisibility(cv.type, cv.bundleExclusive);
+      if (vis === "public") return true;
+      if (!userId) continue;
+
+      if (vis === "premium") {
+        if (await checkSubscription()) return true;
+        const [purchase] = await db
+          .select({ id: videoPurchasesTable.id })
+          .from(videoPurchasesTable)
+          .where(and(eq(videoPurchasesTable.userId, userId), eq(videoPurchasesTable.videoId, cv.id)))
+          .limit(1);
+        if (purchase) return true;
+      } else if (vis === "hidden_bundle") {
+        if (cv.price) {
+          const [purchase] = await db
+            .select({ id: videoPurchasesTable.id })
+            .from(videoPurchasesTable)
+            .where(and(eq(videoPurchasesTable.userId, userId), eq(videoPurchasesTable.videoId, cv.id)))
+            .limit(1);
+          if (purchase) return true;
+        }
+        const [bundlePurchase] = await db
+          .select({ id: bundlePurchasesTable.id })
+          .from(bundlePurchasesTable)
+          .innerJoin(bundleVideosTable, eq(bundleVideosTable.bundleId, bundlePurchasesTable.bundleId))
+          .where(and(eq(bundlePurchasesTable.userId, userId), eq(bundleVideosTable.videoId, cv.id)))
+          .limit(1);
+        if (bundlePurchase) return true;
+      }
+    }
+    return false;
+  }
+
+  // Unlinked Telegram catalog item: controlled by telegram_videos.isPremium.
+  if (!video.isPremium) return true;
+  return await checkSubscription();
+}
+
+// ── Short-TTL Stream Metadata & Positive-Access Cache (eliminates repeat Neon queries across burst Range requests) ──
+const STREAM_ACCESS_CACHE_TTL_MS = 10_000;
+const STREAM_ACCESS_CACHE_MAX = 500;
+const streamUserNotBannedCache = new Map<string, number>();
+const streamVideoAccessCache = new Map<string, { video: any; expiresAt: number }>();
+
+async function isTicketUserAllowed(userId: string): Promise<boolean> {
+  const now = Date.now();
+  const cachedExp = streamUserNotBannedCache.get(userId);
+  if (cachedExp && cachedExp > now) return true;
+  const [u] = await db.select({ isBanned: usersTable.isBanned })
+    .from(usersTable).where(eq(usersTable.id, userId)).limit(1);
+  if (!u || u.isBanned) return false;
+  if (streamUserNotBannedCache.size >= STREAM_ACCESS_CACHE_MAX) {
+    const oldest = streamUserNotBannedCache.keys().next().value;
+    if (oldest) streamUserNotBannedCache.delete(oldest);
+  }
+  streamUserNotBannedCache.set(userId, now + STREAM_ACCESS_CACHE_TTL_MS);
+  return true;
+}
+
+async function resolveAccessibleStreamVideo(
+  videoId: string,
+  user: { userId: string; role: string } | undefined,
+): Promise<{ status: "ok"; video: any } | { status: "not_found" } | { status: "forbidden" }> {
+  const isStaff = Boolean(user && ["admin", "owner"].includes(user.role));
+  const cacheKey = `${videoId}:${user?.userId ?? "guest"}:${isStaff ? "staff" : "std"}`;
+  const now = Date.now();
+  const cached = streamVideoAccessCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return { status: "ok", video: cached.video };
+  }
+
+  const [row] = await db.select({
+    video: telegramVideosTable,
+  }).from(telegramVideosTable)
+    .innerJoin(telegramSourcesTable,
+      eq(telegramVideosTable.telegramSourceId, telegramSourcesTable.id))
+    .where(and(
+      eq(telegramVideosTable.id, videoId),
+      eq(telegramSourcesTable.enabled, true),
     ))
     .limit(1);
 
-  return !!sub;
+  if (!row) return { status: "not_found" };
+  if (!isStaff && !TELEGRAM_VIDEO_PUBLIC_STATUSES.includes(row.video.status as any)) {
+    return { status: "not_found" };
+  }
+
+  const hasAccess = await checkTelegramVideoAccess(user?.userId, row.video);
+  if (!hasAccess) return { status: "forbidden" };
+
+  if (row.video.status !== "error" && row.video.status !== "unavailable") {
+    if (streamVideoAccessCache.size >= STREAM_ACCESS_CACHE_MAX) {
+      const oldest = streamVideoAccessCache.keys().next().value;
+      if (oldest) streamVideoAccessCache.delete(oldest);
+    }
+    streamVideoAccessCache.set(cacheKey, { video: row.video, expiresAt: now + STREAM_ACCESS_CACHE_TTL_MS });
+  }
+
+  return { status: "ok", video: row.video };
 }
 
 /**
@@ -123,97 +286,188 @@ async function checkTelegramVideoAccess(
  * Accepts EITHER:
  *   A. a normal Bearer-authenticated request (verified by the standard
  *      authenticate middleware), or
- *   B. a valid short-lived playback ticket (?ticket=..., issued by the
- *      stream-ticket endpoint after full auth + premium access checks).
+ *   B. a valid signed playback ticket (?ticket=..., issued by the
+ *      stream-ticket endpoint after access verification).
  *
- * Requests with neither are rejected with 401 — the endpoint is never public
- * and premium protection stays fully enforced (the route re-checks access
- * via checkTelegramVideoAccess for every request).
+ * Requests with neither are rejected with 401 — the endpoint always requires
+ * a signed ticket or Bearer token, and access is re-checked from PostgreSQL
+ * on every stream request via checkTelegramVideoAccess.
  */
 async function streamAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
+  const targetVideoId = (req.params.id || req.params.videoId) as string;
+
   // A. Normal authenticated request with the Authorization header.
   if (req.headers.authorization?.startsWith("Bearer ")) {
     await authenticate(req, res, next);
     return;
   }
 
-  // B. Short-lived playback ticket.
+  // B. Signed playback ticket.
   const ticket = req.query.ticket;
   if (typeof ticket !== "string" || !ticket) {
     res.status(401).json({ error: "Unauthorized" });
     return;
   }
   const payload = verifyStreamTicket(ticket);
-  if (!payload || payload.videoId !== req.params.id) {
+  if (!payload || payload.videoId !== targetVideoId) {
     logger.info(
-      { videoId: req.params.id },
+      { videoId: targetVideoId },
       "[TELEGRAM STREAM] ticket invalid, expired, or video mismatch",
     );
     res.status(401).json({ error: "Invalid or expired stream ticket" });
     return;
   }
 
-  // The ticket proves the user had access when it was issued; re-verify the
-  // user still exists and is not banned (tickets can outlive a ban).
-  const [u] = await db.select({ isBanned: usersTable.isBanned })
-    .from(usersTable).where(eq(usersTable.id, payload.userId)).limit(1);
-  if (!u || u.isBanned) {
+  if (payload.userId === "guest") {
+    logger.info({ videoId: targetVideoId, authMode: "guest-ticket" }, "[TELEGRAM STREAM] ticket validated");
+    req.user = undefined;
+    next();
+    return;
+  }
+
+  if (!isValidUuid(payload.userId)) {
+    res.status(401).json({ error: "Invalid stream ticket" });
+    return;
+  }
+  if (!(await isTicketUserAllowed(payload.userId))) {
     res.status(403).json({ error: "Access denied" });
     return;
   }
 
-  logger.info({ videoId: req.params.id }, "[TELEGRAM STREAM] ticket validated");
-  // Minimal identity for the access check — checkTelegramVideoAccess
-  // re-resolves the live role from the DB for premium checks, so the
-  // placeholder role is never trusted.
+  logger.info({ videoId: targetVideoId }, "[TELEGRAM STREAM] ticket validated");
   req.user = { userId: payload.userId, role: "user", jti: "stream-ticket" };
   next();
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// WEBHOOK — public, no auth (Telegram sends updates here)
+// WEBHOOK — public, verified via persistent secret + update_id dedup
 // ═══════════════════════════════════════════════════════════════════════════
 
-router.post("/telegram/webhook", async (req, res) => {
-  const update = req.body || {};
-  const updateType = update.message ? "message" : update.channel_post ? "channel_post"
-    : update.edited_message ? "edited_message" : update.edited_channel_post ? "edited_channel_post"
-    : "unknown";
-  const chatId = update.message?.chat?.id ?? update.channel_post?.chat?.id
-    ?? update.edited_message?.chat?.id ?? update.edited_channel_post?.chat?.id ?? null;
-  const messageId = update.message?.message_id ?? update.channel_post?.message_id
-    ?? update.edited_message?.message_id ?? update.edited_channel_post?.message_id ?? null;
+const telegramUpdateSchema = z.object({
+  update_id: z.number().int().nonnegative(),
+}).passthrough();
+
+const setupWebhookBodySchema = z.object({
+  url: z.string().trim().max(512).optional(),
+  force: z.boolean().optional(),
+});
+
+const regenerateSecretBodySchema = z.object({
+  url: z.string().trim().max(512).optional(),
+});
+
+async function writeOwnerTelegramAudit(
+  req: Request,
+  action: string,
+  details: Record<string, unknown>,
+): Promise<void> {
+  try {
+    await db.insert(auditLogsTable).values({
+      userId: req.user?.userId ?? null,
+      action,
+      entity: "telegram_integration",
+      entityId: "default",
+      details: JSON.stringify(details),
+      ipAddress: (req.headers["x-forwarded-for"] as string)?.split(",")[0]?.trim() || req.ip || null,
+      userAgent: typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"].slice(0, 250) : null,
+    });
+  } catch {
+    // Audit logging should not abort a completed owner action
+  }
+}
+
+router.post("/telegram/webhook", telegramWebhookRateLimit, async (req, res) => {
+  const parsed = telegramUpdateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid Telegram update payload" });
+    return;
+  }
+
+  const update = parsed.data as any;
+  const updateType = update.callback_query
+    ? "callback_query"
+    : update.message
+      ? "message"
+      : update.channel_post
+        ? "channel_post"
+        : update.edited_message
+          ? "edited_message"
+          : update.edited_channel_post
+            ? "edited_channel_post"
+            : "unknown";
+  const msgObj = update.callback_query?.message || update.message || update.channel_post || update.edited_message || update.edited_channel_post;
+  const chatId = msgObj?.chat?.id != null ? String(msgObj.chat.id) : null;
+  const messageId = msgObj?.message_id ?? null;
+
   logger.info(
-    { updateId: update.update_id ?? null, updateType, chatId, messageId },
+    { updateId: update.update_id, updateType, chatId, messageId },
     "[TELEGRAM] Webhook received",
   );
 
-  // Verify webhook secret if configured.
-  const webhookSecret = process.env.TELEGRAM_WEBHOOK_SECRET;
-  if (webhookSecret) {
+  // 1. Validate X-Telegram-Bot-Api-Secret-Token against persistent encrypted secret
+  const { secret, disconnected } = await getActiveWebhookSecretForVerification();
+  if (disconnected) {
+    res.status(403).json({ error: "Telegram integration is disconnected" });
+    return;
+  }
+  if (secret) {
     const headerSecret = req.headers["x-telegram-bot-api-secret-token"];
-    if (headerSecret !== webhookSecret) {
-      logger.warn("[TELEGRAM] Webhook secret mismatch — rejecting");
+    if (!verifyWebhookSecret(headerSecret, secret)) {
+      logger.warn({ updateId: update.update_id }, "[TELEGRAM] Webhook secret mismatch — rejecting");
+      await recordWebhookVerificationResult({
+        ok: false,
+        errorMessage: "Rejected webhook request with invalid X-Telegram-Bot-Api-Secret-Token",
+      });
       res.status(401).json({ error: "Unauthorized" });
       return;
     }
   }
 
-  // Persist the import log before acknowledging the webhook. Returning 5xx on
-  // persistence failure lets Telegram redeliver the update; duplicate checks
-  // and the video unique index make those retries idempotent.
+  // 2. Atomic update_id deduplication across retries
+  const dedupInserted = await db
+    .insert(telegramWebhookUpdatesTable)
+    .values({
+      updateId: update.update_id,
+      updateType,
+      chatId,
+      status: "processed",
+    })
+    .onConflictDoNothing({ target: telegramWebhookUpdatesTable.updateId })
+    .returning({ updateId: telegramWebhookUpdatesTable.updateId });
+
+  if (dedupInserted.length === 0) {
+    logger.info({ updateId: update.update_id }, "[TELEGRAM] Duplicate update_id ignored");
+    await recordWebhookVerificationResult({ ok: true });
+    res.status(200).json({ ok: true, deduplicated: true });
+    return;
+  }
+
+  // 3. Process update safely
   try {
     const result = await processIncomingUpdate(update);
     if (result.reason === "error") {
+      await db.delete(telegramWebhookUpdatesTable)
+        .where(eq(telegramWebhookUpdatesTable.updateId, update.update_id))
+        .catch(() => {});
+      await recordWebhookVerificationResult({
+        ok: false,
+        errorMessage: "Failed to process incoming webhook update",
+      });
       res.status(500).json({ ok: false });
       return;
     }
+    await recordWebhookVerificationResult({ ok: true });
     res.status(200).json({ ok: true });
   } catch (err) {
-    logger.error(
-      getTelegramErrorDiagnostics(err),
-      "[TELEGRAM] Webhook processing error",
-    );
+    await db.delete(telegramWebhookUpdatesTable)
+      .where(eq(telegramWebhookUpdatesTable.updateId, update.update_id))
+      .catch(() => {});
+    const diagnostics = getTelegramErrorDiagnostics(err);
+    await recordWebhookVerificationResult({
+      ok: false,
+      errorMessage: diagnostics.postgresMessage || diagnostics.errorMessage || "Webhook processing error",
+    });
+    logger.error(diagnostics, "[TELEGRAM] Webhook processing error");
     res.status(500).json({ ok: false });
   }
 });
@@ -450,80 +704,38 @@ router.patch("/admin/telegram/videos/:id", authenticate, requireRole("admin", "o
 // ── POST /api/admin/telegram/webhook/setup — set Telegram webhook ────────────
 router.post("/admin/telegram/webhook/setup", authenticate, requireRole("admin", "owner"), async (req, res) => {
   try {
-    if (!isTelegramConfigured()) {
-      res.status(400).json({ error: "TELEGRAM_BOT_TOKEN not configured" });
+    const parsedBody = setupWebhookBodySchema.safeParse(req.body ?? {});
+    if (!parsedBody.success) {
+      res.status(400).json({ error: "Invalid request parameters" });
       return;
     }
 
-    // Use the same stable-public-URL policy as startup auto-registration.
-    // An explicit URL is accepted only when it is an HTTPS production endpoint.
-    const requestedUrl = typeof req.body.url === "string" ? req.body.url.trim() : "";
-    const publicUrl = requestedUrl
-      ? normalizeTelegramWebhookEndpoint(requestedUrl)
-      : resolveTelegramWebhookUrl();
+    const result = await autoSetupWebhook({
+      requestedUrl: parsedBody.data.url || undefined,
+      force: parsedBody.data.force ?? true,
+      userId: req.user?.userId,
+    });
 
-    if (requestedUrl && !publicUrl) {
+    if (!result.ok) {
       res.status(400).json({
-        error: "Invalid webhook URL",
-        detail: "Use the exact HTTPS /api/telegram/webhook endpoint on a stable public domain.",
-      });
-      return;
-    }
-
-    if (!publicUrl) {
-      res.status(400).json({
-        error: "No stable public webhook URL is configured.",
-        detail: "Set PUBLIC_BASE_URL for a custom domain or run this setup from the published app.",
-      });
-      return;
-    }
-
-    const secretToken = process.env.TELEGRAM_WEBHOOK_SECRET;
-
-    await setWebhook(publicUrl, secretToken);
-
-    // Verify that Telegram actually reports the expected webhook URL.
-    const info = await getWebhookInfo();
-    if (info.url !== publicUrl) {
-      logger.error({ expected: publicUrl, actual: info.url }, "[TELEGRAM] Webhook URL mismatch after setWebhook");
-      res.status(500).json({
         success: false,
-        error: "Webhook URL mismatch",
-        detail: `Expected ${publicUrl} but Telegram reports ${info.url || "(empty)"}`,
-        webhookUrl: info.url,
+        error: result.error || "Failed to setup webhook",
       });
       return;
     }
 
-    // If Telegram reports a last_error_message, surface it as a webhook error.
-    if (info.lastErrorMessage) {
-      logger.warn({ lastError: info.lastErrorMessage }, "[TELEGRAM] Webhook has last_error_message");
-      res.json({
-        success: true,
-        warning: `Webhook set but Telegram reports an error: ${info.lastErrorMessage}`,
-        webhookUrl: publicUrl,
-        lastErrorMessage: info.lastErrorMessage,
-        lastErrorDate: info.lastErrorDate || null,
-        pendingUpdates: info.pendingUpdateCount,
-      });
-      return;
-    }
-
-    // Get bot info to show the username.
-    const botInfo = await getBotInfo();
-
-    logger.info({ url: publicUrl, bot: botInfo?.username }, "[TELEGRAM] Webhook set");
     res.json({
       success: true,
-      webhookUrl: publicUrl,
-      botUsername: botInfo?.username || null,
-      pendingUpdates: info.pendingUpdateCount,
+      webhookUrl: result.webhookUrl,
+      botUsername: result.botUsername || null,
+      pendingUpdates: result.pendingUpdates ?? 0,
+      ...(result.warning ? { warning: result.warning } : {}),
     });
   } catch (err) {
-    logger.error({ err }, "POST /admin/telegram/webhook/setup failed");
+    logger.error({ err: sanitizeError(err instanceof Error ? err.message : String(err)) }, "POST /admin/telegram/webhook/setup failed");
     res.status(500).json({
       error: "Failed to set webhook",
-      detail: err instanceof Error ? err.message : "Unknown error",
+      detail: sanitizeError(err instanceof Error ? err.message : "Unknown error"),
     });
   }
 });
@@ -543,11 +755,11 @@ router.get("/admin/telegram/webhook/info", authenticate, requireRole("admin", "o
       pendingUpdateCount: info.pendingUpdateCount,
       lastErrorDate: info.lastErrorDate || null,
       lastErrorMessage: info.lastErrorMessage || null,
-      allowedUpdates: ["message", "channel_post", "edited_message", "edited_channel_post"],
+      allowedUpdates: info.allowedUpdates || ["message", "channel_post", "edited_message", "edited_channel_post", "callback_query"],
       hasCustomCertificate: info.hasCustomCertificate || false,
     });
   } catch (err) {
-    logger.error({ err }, "GET /admin/telegram/webhook/info failed");
+    logger.error({ err: sanitizeError(err instanceof Error ? err.message : String(err)) }, "GET /admin/telegram/webhook/info failed");
     res.status(500).json({ error: "Failed to get webhook info" });
   }
 });
@@ -564,7 +776,7 @@ router.delete("/admin/telegram/webhook", authenticate, requireRole("admin", "own
     logger.info("[TELEGRAM] Webhook deleted");
     res.json({ success: true });
   } catch (err) {
-    logger.error({ err }, "DELETE /admin/telegram/webhook failed");
+    logger.error({ err: sanitizeError(err instanceof Error ? err.message : String(err)) }, "DELETE /admin/telegram/webhook failed");
     res.status(500).json({ error: "Failed to delete webhook" });
   }
 });
@@ -573,9 +785,7 @@ router.delete("/admin/telegram/webhook", authenticate, requireRole("admin", "own
 router.get("/admin/telegram/webhook/test", authenticate, requireRole("admin", "owner"), async (_req, res) => {
   const errors: string[] = [];
 
-  // 1. TELEGRAM_BOT_TOKEN exists
   if (!isTelegramConfigured()) {
-    // Still check the database even without a token — don't hide DB errors.
     let dbOk = false;
     try {
       await db.execute(sql`SELECT 1`);
@@ -595,13 +805,11 @@ router.get("/admin/telegram/webhook/test", authenticate, requireRole("admin", "o
     return;
   }
 
-  // 2. Telegram getMe succeeds (fresh call — never cached)
   let botApiOk = false;
   const botResult = await testBotApi();
   botApiOk = botResult.ok;
   if (!botResult.ok) errors.push(`getMe failed: ${botResult.error}`);
 
-  // 3. Telegram getWebhookInfo succeeds
   let webhookOk = false;
   let webhookUrl = "";
   let pendingUpdates = 0;
@@ -613,10 +821,9 @@ router.get("/admin/telegram/webhook/test", authenticate, requireRole("admin", "o
     if (!info.url) errors.push("No webhook URL set");
     if (info.lastErrorMessage) errors.push(`Last webhook error: ${info.lastErrorMessage}`);
   } catch (err) {
-    errors.push(`getWebhookInfo failed: ${err instanceof Error ? err.message : "Unknown"}`);
+    errors.push(`getWebhookInfo failed: ${sanitizeError(err instanceof Error ? err.message : "Unknown")}`);
   }
 
-  // 4-5. Webhook URL matches PUBLIC_BASE_URL + /api/telegram/webhook
   const expectedWebhookUrl = resolveTelegramWebhookUrl();
   if (expectedWebhookUrl && webhookUrl) {
     if (webhookUrl !== expectedWebhookUrl) {
@@ -627,12 +834,11 @@ router.get("/admin/telegram/webhook/test", authenticate, requireRole("admin", "o
     errors.push("No stable HTTPS webhook URL can be resolved for this deployment");
   }
 
-  // 6. Webhook secret configured
-  if (!process.env.TELEGRAM_WEBHOOK_SECRET) {
-    errors.push("TELEGRAM_WEBHOOK_SECRET not configured");
+  const { secret } = await getActiveWebhookSecretForVerification();
+  if (!secret && !process.env.TELEGRAM_WEBHOOK_SECRET) {
+    errors.push("Webhook secret not provisioned yet (run Auto Setup Webhook)");
   }
 
-  // 7. Database connection works
   let dbOk = false;
   try {
     await db.execute(sql`SELECT 1`);
@@ -645,12 +851,222 @@ router.get("/admin/telegram/webhook/test", authenticate, requireRole("admin", "o
     botApi: botApiOk ? "ok" : "error",
     webhook: webhookOk ? "ok" : "error",
     database: dbOk ? "ok" : "error",
-      publicBaseUrl: expectedWebhookUrl ? new URL(expectedWebhookUrl).origin : null,
+    publicBaseUrl: expectedWebhookUrl ? new URL(expectedWebhookUrl).origin : null,
     webhookUrl: webhookUrl || null,
     pendingUpdates,
     errors,
   });
 });
+
+// ═══════════════════════════════════════════════════════════════════════════
+// OWNER INTEGRATION COCKPIT — strict owner role + rate limit + audit log
+// ═══════════════════════════════════════════════════════════════════════════
+
+router.get(
+  "/owner/telegram/integration/status",
+  authenticate,
+  requireRole("owner"),
+  ownerTelegramRateLimit,
+  async (_req, res) => {
+    try {
+      const status = await getIntegrationStatus({ forceRefresh: false, probeReachability: false });
+      res.json({
+        ...status,
+        mtproto: getMtProtoStatus(),
+        polling: getPollingStatus(),
+      });
+    } catch (err) {
+      logger.error({ err: sanitizeError(err instanceof Error ? err.message : String(err)) }, "GET /owner/telegram/integration/status failed");
+      res.status(500).json({ error: "Failed to load Telegram integration status" });
+    }
+  },
+);
+
+router.post(
+  "/owner/telegram/integration/refresh",
+  authenticate,
+  requireRole("owner"),
+  ownerTelegramRateLimit,
+  async (_req, res) => {
+    try {
+      const status = await getIntegrationStatus({ forceRefresh: true, probeReachability: true });
+      res.json({
+        ok: true,
+        status: {
+          ...status,
+          mtproto: getMtProtoStatus(),
+          polling: getPollingStatus(),
+        },
+      });
+    } catch (err) {
+      logger.error({ err: sanitizeError(err instanceof Error ? err.message : String(err)) }, "POST /owner/telegram/integration/refresh failed");
+      res.status(500).json({ error: "Failed to refresh Telegram status" });
+    }
+  },
+);
+
+router.post(
+  "/owner/telegram/integration/setup-webhook",
+  authenticate,
+  requireRole("owner"),
+  ownerTelegramRateLimit,
+  async (req, res) => {
+    try {
+      const parsed = setupWebhookBodySchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: "Invalid setup request" });
+        return;
+      }
+
+      const result = await autoSetupWebhook({
+        requestedUrl: parsed.data.url || undefined,
+        force: parsed.data.force ?? true,
+        userId: req.user?.userId,
+      });
+
+      await writeOwnerTelegramAudit(req, "telegram_webhook_setup", {
+        ok: result.ok,
+        alreadyRegistered: result.alreadyRegistered ?? false,
+        webhookUrl: result.webhookUrl ?? null,
+      });
+
+      if (!result.ok) {
+        res.status(400).json(result);
+        return;
+      }
+
+      res.json({
+        ...result,
+        status: result.status
+          ? { ...result.status, mtproto: getMtProtoStatus(), polling: getPollingStatus() }
+          : undefined,
+      });
+    } catch (err) {
+      logger.error({ err: sanitizeError(err instanceof Error ? err.message : String(err)) }, "POST /owner/telegram/integration/setup-webhook failed");
+      res.status(500).json({ error: "Failed to configure Telegram webhook" });
+    }
+  },
+);
+
+router.post(
+  "/owner/telegram/integration/test",
+  authenticate,
+  requireRole("owner"),
+  ownerTelegramRateLimit,
+  async (_req, res) => {
+    try {
+      const result = await runIntegrationConnectionTest();
+      res.json({
+        ...result,
+        status: {
+          ...result.status,
+          mtproto: getMtProtoStatus(),
+          polling: getPollingStatus(),
+        },
+      });
+    } catch (err) {
+      logger.error({ err: sanitizeError(err instanceof Error ? err.message : String(err)) }, "POST /owner/telegram/integration/test failed");
+      res.status(500).json({ error: "Failed to test Telegram Bot API connection" });
+    }
+  },
+);
+
+router.post(
+  "/owner/telegram/integration/regenerate-secret",
+  authenticate,
+  requireRole("owner"),
+  ownerTelegramRateLimit,
+  async (req, res) => {
+    try {
+      const parsed = regenerateSecretBodySchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: "Invalid request" });
+        return;
+      }
+
+      const result = await regenerateWebhookSecret({
+        userId: req.user?.userId,
+        requestedUrl: parsed.data.url || undefined,
+      });
+
+      await writeOwnerTelegramAudit(req, "telegram_webhook_secret_regenerated", {
+        reRegistered: result.reRegistered,
+      });
+
+      res.json({
+        ...result,
+        status: {
+          ...result.status,
+          mtproto: getMtProtoStatus(),
+          polling: getPollingStatus(),
+        },
+      });
+    } catch (err) {
+      logger.error({ err: sanitizeError(err instanceof Error ? err.message : String(err)) }, "POST /owner/telegram/integration/regenerate-secret failed");
+      res.status(500).json({ error: "Failed to regenerate webhook secret" });
+    }
+  },
+);
+
+router.post(
+  "/owner/telegram/integration/disconnect",
+  authenticate,
+  requireRole("owner"),
+  ownerTelegramRateLimit,
+  async (req, res) => {
+    try {
+      const result = await disconnectTelegramIntegration({ userId: req.user?.userId });
+      await writeOwnerTelegramAudit(req, "telegram_integration_disconnected", { ok: result.ok });
+      res.json({
+        ...result,
+        status: {
+          ...result.status,
+          mtproto: getMtProtoStatus(),
+          polling: getPollingStatus(),
+        },
+      });
+    } catch (err) {
+      logger.error({ err: sanitizeError(err instanceof Error ? err.message : String(err)) }, "POST /owner/telegram/integration/disconnect failed");
+      res.status(500).json({ error: "Failed to disconnect Telegram integration" });
+    }
+  },
+);
+
+router.post(
+  "/owner/telegram/integration/mtproto/test",
+  authenticate,
+  requireRole("owner"),
+  ownerTelegramRateLimit,
+  async (_req, res) => {
+    try {
+      const result = await testMtProtoConnection();
+      res.json(result);
+    } catch (err) {
+      logger.error({ err: sanitizeError(err instanceof Error ? err.message : String(err)) }, "POST /owner/telegram/integration/mtproto/test failed");
+      res.status(500).json({ error: "Failed to test MTProto connection" });
+    }
+  },
+);
+
+router.post(
+  "/owner/telegram/integration/mtproto/reconnect",
+  authenticate,
+  requireRole("owner"),
+  ownerTelegramRateLimit,
+  async (req, res) => {
+    try {
+      const mtproto = await reconnectMtProto();
+      await writeOwnerTelegramAudit(req, "telegram_mtproto_reconnected", {
+        state: mtproto.state,
+        connected: mtproto.connected,
+      });
+      res.json({ ok: mtproto.connected, mtproto });
+    } catch (err) {
+      logger.error({ err: sanitizeError(err instanceof Error ? err.message : String(err)) }, "POST /owner/telegram/integration/mtproto/reconnect failed");
+      res.status(500).json({ error: "Failed to reconnect MTProto" });
+    }
+  },
+);
 
 // ── GET /api/admin/telegram/mtproto/health — MTProto diagnostic (admin-only) ─
 router.get("/admin/telegram/mtproto/health", authenticate, requireRole("admin", "owner"), async (_req, res) => {
@@ -952,6 +1368,8 @@ router.get("/admin/telegram/health", authenticate, requireRole("admin", "owner")
         state: mtProtoStatus.state,
         error: mtProtoStatus.error,
       },
+      diagnostics: getStreamDiagnosticsSummary(),
+      runtimeCompatibility: getStreamingRuntimeCompatibility(),
     });
   } catch (err) {
     logger.error({ err }, "GET /admin/telegram/health failed");
@@ -1170,16 +1588,56 @@ router.get("/telegram-videos/sources", optionalAuth, async (_req, res) => {
   }
 });
 
+// ── GET /api/telegram-videos/:id/stream-diagnostic — admin/owner stream probe ──
+router.get("/telegram-videos/:id/stream-diagnostic", authenticate, requireRole("admin", "owner"), async (req, res) => {
+  const id = req.params.id as string;
+  if (!isValidUuid(id)) {
+    res.status(400).json({ error: "ID video tidak valid" });
+    return;
+  }
+
+  const rawRange = typeof req.query.range === "string" ? req.query.range : undefined;
+  const rawMaxBytes = typeof req.query.maxBytes === "string" ? req.query.maxBytes : undefined;
+  const parsed = parseDiagnosticRange(rawRange, rawMaxBytes);
+  if (!parsed.ok) {
+    res.status(400).json({ error: parsed.error });
+    return;
+  }
+
+  try {
+    const result = await runVideoStreamDiagnostic({
+      videoId: id,
+      range: parsed.range,
+    });
+    if (!result.found) {
+      res.status(404).json({ error: "Video tidak ditemukan" });
+      return;
+    }
+    res.status(200).json({
+      ...result,
+      recentStreamDiagnostics: getRecentStreamDiagnostics(result.video.telegramVideoId ?? id, 10),
+      runtimeCompatibility: getStreamingRuntimeCompatibility(),
+    });
+  } catch (err) {
+    const message = sanitizeDiagnosticErrorMessage(err, "Gagal menjalankan diagnostik stream Telegram");
+    logger.error({ videoId: id, err: message }, "GET /telegram-videos/:id/stream-diagnostic failed");
+    res.status(502).json({ error: message });
+  }
+});
+
 // ── GET /api/telegram-videos/:id — get a single video ───────────────────────
 router.get("/telegram-videos/:id", optionalAuth, async (req, res) => {
+  const id = req.params.id as string;
+  if (!isValidUuid(id)) { res.status(404).json({ error: "Not found" }); return; }
   try {
     const [row] = await db.select({
       video: telegramVideosTable,
       sourceName: telegramSourcesTable.name,
+      sourceEnabled: telegramSourcesTable.enabled,
     }).from(telegramVideosTable)
       .innerJoin(telegramSourcesTable,
         eq(telegramVideosTable.telegramSourceId, telegramSourcesTable.id))
-      .where(eq(telegramVideosTable.id, req.params.id as string))
+      .where(eq(telegramVideosTable.id, id))
       .limit(1);
 
     if (!row) { res.status(404).json({ error: "Not found" }); return; }
@@ -1193,6 +1651,26 @@ router.get("/telegram-videos/:id", optionalAuth, async (req, res) => {
 
     const hasAccess = await checkTelegramVideoAccess(req.user?.userId, row.video);
 
+    let streamTicket: string | null = null;
+    let streamUrl: string | null = null;
+    if (
+      hasAccess &&
+      row.sourceEnabled &&
+      row.video.status !== "error" &&
+      row.video.status !== "unavailable" &&
+      (row.video.telegramFileId || isMtProtoConfigured() || isMtProtoReady())
+    ) {
+      const issued = createStreamTicket(row.video.id, req.user?.userId ?? "guest");
+      streamTicket = issued.ticket;
+      streamUrl = `/api/telegram-videos/${row.video.id}/stream?ticket=${encodeURIComponent(issued.ticket)}`;
+      prefetchTelegramSlices({
+        videoId: row.video.id,
+        chatId: row.video.telegramChatId,
+        messageId: row.video.telegramMessageId,
+        fileSize: row.video.fileSize ?? null,
+      });
+    }
+
     res.json({
       ...row.video,
       sourceName: row.sourceName,
@@ -1200,6 +1678,8 @@ router.get("/telegram-videos/:id", optionalAuth, async (req, res) => {
       thumbnailFileId: undefined,
       hasThumbnail: Boolean(row.video.thumbnailUrl || row.video.thumbnailFileId),
       hasAccess,
+      streamTicket,
+      streamUrl,
     });
   } catch (err) {
     logger.error({ err }, "GET /telegram-videos/:id failed");
@@ -1210,8 +1690,13 @@ router.get("/telegram-videos/:id", optionalAuth, async (req, res) => {
 // Serve the original Telegram thumbnail when persistent media storage has not
 // produced a public thumbnail URL. Telegram file IDs and the bot token stay on
 // the server; clients request this endpoint by video ID only.
+const THUMB_CACHE_TTL_MS = 30 * 60 * 1000;
+const THUMB_CACHE_MAX = 200;
+const telegramThumbnailCache = new Map<string, { contentType: string; data: Buffer; expiresAt: number }>();
+
 router.get("/telegram-videos/:id/thumbnail", optionalAuth, async (req, res) => {
   const videoId = req.params.id as string;
+  if (!isValidUuid(videoId)) { res.status(404).json({ error: "Not found" }); return; }
   try {
     const [row] = await db.select({
       video: telegramVideosTable,
@@ -1234,6 +1719,17 @@ router.get("/telegram-videos/:id/thumbnail", optionalAuth, async (req, res) => {
     }
     if (!row.video.thumbnailFileId) {
       res.status(404).json({ error: "Thumbnail not available" }); return;
+    }
+
+    const cachedThumb = telegramThumbnailCache.get(videoId);
+    if (cachedThumb && cachedThumb.expiresAt > Date.now()) {
+      res
+        .status(200)
+        .setHeader("Content-Type", cachedThumb.contentType)
+        .setHeader("Content-Length", String(cachedThumb.data.length))
+        .setHeader("Cache-Control", "private, max-age=3600")
+        .send(cachedThumb.data);
+      return;
     }
 
     const fileInfo = await getFileInfo(row.video.thumbnailFileId);
@@ -1266,11 +1762,24 @@ router.get("/telegram-videos/:id/thumbnail", optionalAuth, async (req, res) => {
       );
       res.status(502).json({ error: "Telegram thumbnail unavailable" }); return;
     }
+
+    if (image.length <= 256 * 1024) {
+      if (telegramThumbnailCache.size >= THUMB_CACHE_MAX) {
+        const oldest = telegramThumbnailCache.keys().next().value;
+        if (oldest) telegramThumbnailCache.delete(oldest);
+      }
+      telegramThumbnailCache.set(videoId, {
+        contentType,
+        data: image,
+        expiresAt: Date.now() + THUMB_CACHE_TTL_MS,
+      });
+    }
+
     res
       .status(200)
       .setHeader("Content-Type", contentType)
       .setHeader("Content-Length", String(image.length))
-      .setHeader("Cache-Control", "private, max-age=300")
+      .setHeader("Cache-Control", "private, max-age=3600")
       .send(image);
   } catch (err) {
     // Avoid logging Bot API URLs, which contain the bot token.
@@ -1289,7 +1798,9 @@ router.get("/telegram-videos/:id/thumbnail", optionalAuth, async (req, res) => {
 // GET .../stream?ticket=<ticket>. The ticket contains ONLY videoId + userId,
 // with no expiry so later Range requests remain valid — never the bot token
 // or a Telegram file_id.
-router.post("/telegram-videos/:id/stream-ticket", authenticate, async (req, res) => {
+router.post("/telegram-videos/:id/stream-ticket", optionalAuth, async (req, res) => {
+  const id = req.params.id as string;
+  if (!isValidUuid(id)) { res.status(404).json({ error: "Not found" }); return; }
   try {
     const [row] = await db.select({
       video: telegramVideosTable,
@@ -1297,7 +1808,7 @@ router.post("/telegram-videos/:id/stream-ticket", authenticate, async (req, res)
       .innerJoin(telegramSourcesTable,
         eq(telegramVideosTable.telegramSourceId, telegramSourcesTable.id))
       .where(and(
-        eq(telegramVideosTable.id, req.params.id as string),
+        eq(telegramVideosTable.id, id),
         eq(telegramSourcesTable.enabled, true),
       ))
       .limit(1);
@@ -1305,16 +1816,22 @@ router.post("/telegram-videos/:id/stream-ticket", authenticate, async (req, res)
     if (!row) { res.status(404).json({ error: "Not found" }); return; }
 
     // Block non-completed videos — no stream ticket for unprocessed videos.
-    if (!TELEGRAM_VIDEO_PUBLIC_STATUSES.includes(row.video.status as any)) {
+    const isStaff = req.user && ["admin", "owner"].includes(req.user.role);
+    if (!isStaff && !TELEGRAM_VIDEO_PUBLIC_STATUSES.includes(row.video.status as any)) {
       res.status(404).json({ error: "Not found" }); return;
     }
 
-    const hasAccess = await checkTelegramVideoAccess(req.user!.userId, row.video);
+    const hasAccess = await checkTelegramVideoAccess(req.user?.userId, row.video);
     if (!hasAccess) {
-      res.status(403).json({ error: "Access denied — premium subscription required" }); return;
+      if (!req.user) {
+        res.status(401).json({ error: "Login required — premium subscription or purchase required" });
+      } else {
+        res.status(403).json({ error: "Access denied — premium subscription required" });
+      }
+      return;
     }
 
-    const { ticket, expiresIn } = createStreamTicket(row.video.id, req.user!.userId);
+    const { ticket, expiresIn } = createStreamTicket(row.video.id, req.user?.userId ?? "guest");
     res.json({
       ticket,
       streamUrl: `/api/telegram-videos/${row.video.id}/stream?ticket=${encodeURIComponent(ticket)}`,
@@ -1326,140 +1843,132 @@ router.post("/telegram-videos/:id/stream-ticket", authenticate, async (req, res)
   }
 });
 
-// ── GET /api/telegram-videos/:id/stream — stream video (Range support) ──────
+// ── GET /api/telegram-videos/:id/stream and /api/telegram/stream/:videoId ───
 // Auth: Bearer header (normal API clients) OR ?ticket= playback ticket —
-// never public. See streamAuth above.
-router.head("/telegram-videos/:id/stream", streamAuth, async (req, res) => {
+// never open without ticket/token. See streamAuth above.
+async function handleTelegramStreamHead(req: Request, res: Response): Promise<void> {
+  const id = (req.params.id || req.params.videoId) as string;
+  if (!isValidUuid(id)) { res.status(404).end(); return; }
   try {
-    const [row] = await db.select({
-      video: telegramVideosTable,
-    }).from(telegramVideosTable)
-      .innerJoin(telegramSourcesTable,
-        eq(telegramVideosTable.telegramSourceId, telegramSourcesTable.id))
-      .where(and(
-        eq(telegramVideosTable.id, req.params.id as string),
-        eq(telegramSourcesTable.enabled, true),
-      ))
-      .limit(1);
+    const resolved = await resolveAccessibleStreamVideo(id, req.user);
+    if (resolved.status === "not_found") { res.status(404).end(); return; }
+    if (resolved.status === "forbidden") { res.status(403).end(); return; }
+    const videoRow = resolved.video;
 
-    if (!row) { res.status(404).end(); return; }
-
-    const isStaff = req.user && ["admin", "owner"].includes(req.user.role);
-    if (!isStaff && !TELEGRAM_VIDEO_PUBLIC_STATUSES.includes(row.video.status as any)) {
-      res.status(404).end();
-      return;
-    }
-    if (!(await checkTelegramVideoAccess(req.user!.userId, row.video))) {
-      res.status(403).end();
-      return;
-    }
-    if (row.video.status === "error" || row.video.status === "unavailable") {
+    if (videoRow.status === "error" || videoRow.status === "unavailable") {
       res.status(503).end();
       return;
     }
 
-    let fileSize = row.video.fileSize;
+    let fileSize = videoRow.fileSize;
+    let resolvedMimeType = videoRow.mimeType;
     if ((!fileSize || fileSize <= 0) && isMtProtoConfigured()) {
       try {
-        const info = await import("../lib/telegram/mtproto").then(m => m.getMtProtoFileInfo(row.video.telegramChatId, row.video.telegramMessageId));
+        const info = await import("../lib/telegram/mtproto").then(m => m.getMtProtoFileInfo(videoRow.telegramChatId, videoRow.telegramMessageId));
         fileSize = info.fileSize;
+        if ((!resolvedMimeType || resolvedMimeType === "application/octet-stream") && info.mimeType) {
+          resolvedMimeType = info.mimeType;
+        }
       } catch {
-        // Fallback to row.video.fileSize
+        // Fallback to videoRow metadata
       }
     }
 
-    if (!row.video.telegramFileId && !isMtProtoConfigured() && !isMtProtoReady()) {
+    if (!videoRow.telegramFileId && !isMtProtoConfigured() && !isMtProtoReady()) {
       res.status(404).end();
       return;
     }
 
-    res.setHeader("Content-Type", getVideoContentType(row.video.mimeType));
+    res.setHeader("Content-Type", getVideoContentType(resolvedMimeType));
     res.setHeader("Accept-Ranges", "bytes");
     res.setHeader("Cache-Control", "private, no-store");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+
+    const rangeHeader = req.headers.range;
+    if (rangeHeader && typeof fileSize === "number" && Number.isSafeInteger(fileSize) && fileSize > 0) {
+      const parsed = parseRange(rangeHeader, fileSize);
+      if (!parsed) {
+        res.status(416).setHeader("Content-Range", `bytes */${fileSize}`).end();
+        return;
+      }
+      res.setHeader("Content-Range", `bytes ${parsed.start}-${parsed.end}/${fileSize}`);
+      res.setHeader("Content-Length", String(parsed.end - parsed.start + 1));
+      res.status(206).end();
+      return;
+    }
+
     if (typeof fileSize === "number" && Number.isSafeInteger(fileSize) && fileSize >= 0) {
       res.setHeader("Content-Length", String(fileSize));
     }
     res.status(200).end();
   } catch (err) {
-    logger.error({ err, videoId: req.params.id }, "[TELEGRAM STREAM] HEAD failed");
+    logger.error({ err, videoId: id }, "[TELEGRAM STREAM] HEAD failed");
     res.status(500).end();
   }
-});
+}
 
-router.get("/telegram-videos/:id/stream", streamAuth, async (req, res) => {
+async function handleTelegramStreamGet(req: Request, res: Response): Promise<void> {
+  const id = (req.params.id || req.params.videoId) as string;
+  if (!isValidUuid(id)) { res.status(404).json({ error: "Not found" }); return; }
   try {
     const rangeHeader = req.headers.range;
     logger.info(
-      { videoId: req.params.id, authMode: req.headers.authorization ? "bearer" : "ticket", hasRange: !!rangeHeader },
+      { videoId: id, authMode: req.headers.authorization ? "bearer" : "ticket", hasRange: !!rangeHeader },
       "[TELEGRAM STREAM] request",
     );
     if (rangeHeader) {
-      logger.info({ videoId: req.params.id, range: rangeHeader }, "[TELEGRAM STREAM] range request");
+      logger.info({ videoId: id, range: rangeHeader }, "[TELEGRAM STREAM] range request");
     }
 
-    const [row] = await db.select({
-      video: telegramVideosTable,
-    }).from(telegramVideosTable)
-      .innerJoin(telegramSourcesTable,
-        eq(telegramVideosTable.telegramSourceId, telegramSourcesTable.id))
-      .where(and(
-        eq(telegramVideosTable.id, req.params.id as string),
-        eq(telegramSourcesTable.enabled, true),
-      ))
-      .limit(1);
+    const resolved = await resolveAccessibleStreamVideo(id, req.user);
+    if (resolved.status === "not_found") { res.status(404).json({ error: "Not found" }); return; }
+    if (resolved.status === "forbidden") { res.status(403).json({ error: "Access denied — premium subscription required" }); return; }
+    const videoRow = resolved.video;
 
-    if (!row) { res.status(404).json({ error: "Not found" }); return; }
-
-    // Block non-completed videos — no streaming for unprocessed videos.
-    // Admins can still stream for debugging/monitoring.
-    const isStaff = req.user && ["admin", "owner"].includes(req.user.role);
-    if (!isStaff && !TELEGRAM_VIDEO_PUBLIC_STATUSES.includes(row.video.status as any)) {
-      res.status(404).json({ error: "Not found" }); return;
-    }
-
-    const hasAccess = await checkTelegramVideoAccess(req.user!.userId, row.video);
-    if (!hasAccess) {
-      res.status(403).json({ error: "Access denied — premium subscription required" }); return;
-    }
-
-    // AutoUP-imported videos have telegramFileId = null (they use MTProto
-    // with chatId + messageId, not a Bot API file_id). Allow streaming when
-    // MTProto is available or configured (it can be initialized on demand).
-    if (!row.video.telegramFileId && !isMtProtoConfigured() && !isMtProtoReady()) {
+    if (!videoRow.telegramFileId && !isMtProtoConfigured() && !isMtProtoReady()) {
       res.status(404).json({
         error: "Video file_id not available",
+        errorCode: "TELEGRAM_FILE_NOT_FOUND",
         detail: "Video ini tidak memiliki file_id Telegram dan MTProto tidak tersedia. Set TELEGRAM_API_ID dan TELEGRAM_API_HASH untuk mengaktifkan streaming video tanpa file_id.",
       }); return;
     }
 
-    // Check video status — error/unavailable videos should not be streamed.
-    if (row.video.status === "error" || row.video.status === "unavailable") {
-      res.status(503).json({ error: "Video sedang tidak tersedia", detail: row.video.status }); return;
+    if (videoRow.status === "error" || videoRow.status === "unavailable") {
+      res.status(503).json({
+        error: "Video sedang tidak tersedia",
+        errorCode: "VIDEO_STREAM_FAILED",
+        detail: videoRow.status,
+      }); return;
     }
 
-    // Capture narrowed values — closures lose TypeScript's null-narrowing.
-    const fileId = row.video.telegramFileId;
-    const videoId = row.video.id;
-    const chatId = row.video.telegramChatId;
-    const messageId = row.video.telegramMessageId;
+    const fileId = videoRow.telegramFileId;
+    const videoId = videoRow.id;
+    const chatId = videoRow.telegramChatId;
+    const messageId = videoRow.telegramMessageId;
 
     await enqueueStream(() => streamTelegramVideo({
       fileId,
       videoId,
       chatId,
       messageId,
-      mimeType: row.video.mimeType || "application/octet-stream",
+      mimeType: videoRow.mimeType || "application/octet-stream",
       res,
       rangeHeader: req.headers.range,
-      fileSize: row.video.fileSize ?? null,
+      fileSize: videoRow.fileSize ?? null,
     }));
-    logger.info({ videoId: req.params.id }, "[TELEGRAM STREAM] completed");
+    logger.info({ videoId: id }, "[TELEGRAM STREAM] completed");
   } catch (err) {
-    logger.error({ err, videoId: req.params.id }, "[TELEGRAM STREAM] failed");
+    logger.error({ err, videoId: id }, "[TELEGRAM STREAM] failed");
     if (!res.headersSent) {
-      res.status(500).json({ error: "Streaming failed" });
+      res.status(500).json({ error: "Streaming failed", errorCode: "VIDEO_STREAM_FAILED" });
     }
   }
-});
+}
+
+router.head("/telegram-videos/:id/stream", streamAuth, handleTelegramStreamHead);
+router.get("/telegram-videos/:id/stream", streamAuth, handleTelegramStreamGet);
+router.head("/telegram/stream/:videoId", streamAuth, handleTelegramStreamHead);
+router.get("/telegram/stream/:videoId", streamAuth, handleTelegramStreamGet);
 
 export default router;

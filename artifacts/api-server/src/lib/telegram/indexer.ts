@@ -17,6 +17,7 @@ import {
 import { eq, and, sql, inArray, isNotNull } from "drizzle-orm";
 import { logger } from "../logger";
 import { sendMessage, isTelegramConfigured } from "./client";
+import { handleBotCommandUpdate, handleCallbackQueryUpdate } from "./bot-commands";
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -223,19 +224,16 @@ async function matchSource(chatId: string): Promise<SourceMatchResult> {
  * source + message, skip (Telegram retries updates if 200 is slow).
  */
 export async function processIncomingUpdate(update: any): Promise<{ processed: boolean; reason?: string }> {
-  // ── Handle text commands (e.g. /start) ────────────────────────────────────
-  const textMsg = extractTextMessage(update);
-  if (textMsg) {
-    if (isTelegramConfigured()) {
-      const command = textMsg.text.split(/\s+/)[0].toLowerCase();
-      if (command === "/start") {
-        await sendMessage(textMsg.chatId,
-          "👋 Halo! Saya adalah bot untuk mengindex video.\n\n" +
-          "Kirim atau forward video ke saya, dan video akan otomatis muncul di website.\n\n" +
-          "Untuk import video lama, forward video dari group/channel ke bot ini.");
-      }
-    }
-    return { processed: true, reason: "command" };
+  // ── Handle inline keyboard callback queries ───────────────────────────────
+  if (update?.callback_query) {
+    await handleCallbackQueryUpdate(update);
+    return { processed: true, reason: "callback_query" };
+  }
+
+  // ── Handle text commands (e.g. /start, /help, /profile, /balance, /history, /status) ─
+  const cmdResult = await handleBotCommandUpdate(update);
+  if (cmdResult.handled) {
+    return { processed: true, reason: `command:${cmdResult.command ?? "unknown"}` };
   }
 
   // ── Handle video messages ──────────────────────────────────────────────────

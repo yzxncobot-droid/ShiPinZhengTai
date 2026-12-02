@@ -5,10 +5,42 @@ import {
   homeFeedLikesTable,
   homeFeedCommentsTable,
   usersTable,
+  telegramVideosTable,
+  telegramSourcesTable,
+  TELEGRAM_VIDEO_PUBLIC_STATUSES,
 } from "@workspace/db";
-import { eq, and, desc, asc, sql, count, isNull } from "drizzle-orm";
+import { eq, and, desc, asc, sql, count, inArray } from "drizzle-orm";
 import { authenticate, optionalAuth, requireRole } from "../middlewares/auth";
 import { logger } from "../lib/logger";
+import { createStreamTicket } from "../lib/telegram/stream-tickets";
+import { prefetchTelegramSlices } from "../lib/telegram/streamer";
+import { checkTelegramVideoAccess } from "./telegram";
+
+function extractTelegramStreamVideoId(url?: string | null): string | null {
+  if (!url) return null;
+  const match = url.match(/\/api\/telegram-videos\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/stream/i);
+  return match?.[1] ?? null;
+}
+
+async function validateTelegramFeedVideoUrl(videoUrl: string): Promise<string | null> {
+  const tgId = extractTelegramStreamVideoId(videoUrl);
+  if (!tgId) return null;
+  const [tg] = await db
+    .select({
+      status: telegramVideosTable.status,
+      sourceEnabled: telegramSourcesTable.enabled,
+    })
+    .from(telegramVideosTable)
+    .innerJoin(telegramSourcesTable, eq(telegramVideosTable.telegramSourceId, telegramSourcesTable.id))
+    .where(eq(telegramVideosTable.id, tgId))
+    .limit(1);
+  if (!tg) return "Video Telegram tidak ditemukan";
+  if (!tg.sourceEnabled) return "Sumber Telegram untuk video ini sedang dinonaktifkan";
+  if (!TELEGRAM_VIDEO_PUBLIC_STATUSES.includes(tg.status as any)) {
+    return "Video Telegram belum siap diputar";
+  }
+  return null;
+}
 
 const router = Router();
 
@@ -119,7 +151,56 @@ router.get("/home-feed", optionalAuth, async (_req, res) => {
       .where(and(eq(homeFeedVideosTable.isActive, true), eq(homeFeedVideosTable.status, "published")))
       .orderBy(asc(homeFeedVideosTable.sortOrder), desc(homeFeedVideosTable.createdAt));
 
-    const data = await Promise.all(rows.map((v) => formatPublicVideo(v, userId)));
+    const tgIds = Array.from(
+      new Set(
+        rows
+          .map((r) => extractTelegramStreamVideoId(r.videoUrl))
+          .filter((id): id is string => Boolean(id)),
+      ),
+    );
+    const tgMap = new Map<string, any>();
+    if (tgIds.length > 0) {
+      const tgRows = await db
+        .select({
+          video: telegramVideosTable,
+        })
+        .from(telegramVideosTable)
+        .innerJoin(telegramSourcesTable, eq(telegramVideosTable.telegramSourceId, telegramSourcesTable.id))
+        .where(
+          and(
+            inArray(telegramVideosTable.id, tgIds),
+            eq(telegramSourcesTable.enabled, true),
+            inArray(telegramVideosTable.status, [...TELEGRAM_VIDEO_PUBLIC_STATUSES]),
+          ),
+        );
+      for (const r of tgRows) tgMap.set(r.video.id, r.video);
+    }
+
+    const healthyRows = rows.filter((r) => {
+      const tgId = extractTelegramStreamVideoId(r.videoUrl);
+      return !tgId || tgMap.has(tgId);
+    });
+
+    const data = await Promise.all(healthyRows.map(async (v, idx) => {
+      const item = await formatPublicVideo(v, userId);
+      const tgId = extractTelegramStreamVideoId(item.videoUrl);
+      if (tgId) {
+        const tgVideo = tgMap.get(tgId);
+        if (tgVideo && await checkTelegramVideoAccess(userId, tgVideo)) {
+          const { ticket } = createStreamTicket(tgId, userId ?? "guest");
+          item.videoUrl = `/api/telegram-videos/${tgId}/stream?ticket=${encodeURIComponent(ticket)}`;
+          if (idx < 2) {
+            prefetchTelegramSlices({
+              videoId: tgId,
+              chatId: tgVideo.telegramChatId,
+              messageId: tgVideo.telegramMessageId,
+              fileSize: tgVideo.fileSize ?? null,
+            });
+          }
+        }
+      }
+      return item;
+    }));
     res.json(data);
   } catch (err) {
     logger.error({ err }, "GET /home-feed failed");
@@ -309,6 +390,8 @@ router.post("/admin/home-feed", authenticate, requireRole("admin", "owner"), asy
 
     if (!title?.trim()) { res.status(400).json({ error: "Judul wajib diisi" }); return; }
     if (!videoUrl?.trim()) { res.status(400).json({ error: "Video wajib diupload" }); return; }
+    const tgErr = await validateTelegramFeedVideoUrl(videoUrl.trim());
+    if (tgErr) { res.status(400).json({ error: tgErr }); return; }
 
     const [video] = await db
       .insert(homeFeedVideosTable)
@@ -366,6 +449,10 @@ router.patch("/admin/home-feed/:id", authenticate, requireRole("admin", "owner")
     const fields = ["title", "description", "videoUrl", "thumbnail", "status", "rewardCode"] as const;
     for (const f of fields) {
       if (req.body[f] !== undefined) updates[f] = req.body[f];
+    }
+    if (typeof updates.videoUrl === "string" && updates.videoUrl.trim()) {
+      const tgErr = await validateTelegramFeedVideoUrl(updates.videoUrl.trim());
+      if (tgErr) { res.status(400).json({ error: tgErr }); return; }
     }
     if (req.body.isActive !== undefined) updates.isActive = req.body.isActive !== false && req.body.isActive !== "false";
     if (req.body.sortOrder !== undefined) updates.sortOrder = Number(req.body.sortOrder) || 0;

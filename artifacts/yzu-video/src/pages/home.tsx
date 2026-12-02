@@ -1,11 +1,28 @@
 import { useState } from "react";
 import { useLocation, Link } from "wouter";
 import { useQuery } from "@tanstack/react-query";
-import { Bell, MoreVertical, Play, Flame, Film, Smile, Tv, Sparkles, ChevronRight, Share2, Heart } from "lucide-react";
+import {
+  Bell,
+  MoreVertical,
+  Play,
+  Flame,
+  Film,
+  Smile,
+  Clapperboard,
+  Sparkles,
+  BookOpen,
+  ChevronRight,
+  Share2,
+  Sun,
+  Cloud,
+} from "lucide-react";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { Skeleton } from "@/components/ui/skeleton";
 import { adminFetch } from "@/lib/admin-api";
 import { useAuth } from "@/lib/auth";
 import { BottomNav } from "@/components/layout/BottomNav";
+import { WordRevealTitle } from "@/components/motion/WordRevealTitle";
+import { MotionCard } from "@/components/motion/MotionCard";
 import { useGetSettings } from "@workspace/api-client-react";
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger,
@@ -25,15 +42,14 @@ interface VideoItem {
   price?: number;
 }
 
-// Category Pills with icons & emojis matching Reference Image 2
 const CATEGORIES = [
-  { id: "all", label: "Popular", emoji: "🔥" },
-  { id: "kids", label: "Kids", emoji: "👦" },
-  { id: "animation", label: "Animation", emoji: "🎬" },
-  { id: "movies", label: "Movies", emoji: "🎞️" },
-  { id: "cartoons", label: "Cartoons", emoji: "🦄" },
-  { id: "educational", label: "Edukasi", emoji: "📚" },
-];
+  { id: "all", label: "Popular", Icon: Flame },
+  { id: "kids", label: "Kids", Icon: Smile },
+  { id: "animation", label: "Animation", Icon: Clapperboard },
+  { id: "movies", label: "Movies", Icon: Film },
+  { id: "cartoons", label: "Cartoons", Icon: Sparkles },
+  { id: "educational", label: "Edukasi", Icon: BookOpen },
+] as const;
 
 function formatTime(seconds?: number): string {
   if (!seconds || seconds <= 0) return "03:45";
@@ -83,16 +99,13 @@ export default function Home() {
 
   return (
     <div className="min-h-screen bg-[#fbf9ff] pb-24 text-slate-800">
-      {/* ── Cute Cloud-Themed Top Header Matching Reference Image 2 ── */}
+      {/* ── Top Header ── */}
       <div className="relative overflow-hidden bg-gradient-to-b from-purple-100/90 via-violet-50/60 to-[#fbf9ff] pt-3 pb-4 px-4 border-b border-purple-100/50">
-        {/* Playful cartoon clouds & sparkles in the background */}
         <div className="absolute top-0 right-10 w-28 h-12 bg-white/70 rounded-full blur-[1px] pointer-events-none" />
         <div className="absolute top-2 right-6 w-16 h-10 bg-white/80 rounded-full blur-[1px] pointer-events-none" />
         <div className="absolute top-4 left-40 w-20 h-9 bg-white/50 rounded-full blur-[1px] pointer-events-none" />
-        <div className="absolute top-1 left-2 h-2 w-2 rounded-full bg-amber-300 animate-ping opacity-60" />
-        <div className="absolute top-5 right-28 h-2 w-2 rounded-full bg-purple-300 animate-pulse" />
 
-        <div className="relative z-10 flex items-center justify-between">
+        <div className="relative z-10 max-w-5xl mx-auto flex items-center justify-between">
           {/* Logo: Yzu视频 with Play badge */}
           <Link href="/" className="flex items-center gap-2 select-none group">
             <div className="h-9 w-9 rounded-2xl bg-gradient-to-tr from-purple-600 to-violet-500 flex items-center justify-center shadow-md shadow-purple-500/20 group-hover:scale-105 transition-transform">
@@ -112,16 +125,15 @@ export default function Home() {
           <div className="flex items-center gap-3">
             <button
               onClick={() => setLocation(user ? "/notifications" : "/login")}
-              className="relative h-9 w-9 rounded-full bg-white/80 hover:bg-white border border-purple-100 flex items-center justify-center text-slate-600 hover:text-purple-600 transition-colors shadow-sm"
+              className="relative h-10 w-10 rounded-full bg-white/80 hover:bg-white border border-purple-100 flex items-center justify-center text-slate-600 hover:text-purple-600 transition-colors shadow-sm"
               aria-label="Notifikasi"
             >
               <Bell className="h-4.5 w-4.5" />
-              <span className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-red-500 ring-2 ring-white" />
             </button>
 
             <button
               onClick={() => setLocation(user ? "/profile" : "/login")}
-              className="h-9 w-9 rounded-full overflow-hidden border-2 border-purple-200 bg-white shadow-sm hover:border-purple-400 transition-colors"
+              className="h-10 w-10 rounded-full overflow-hidden border-2 border-purple-200 bg-white shadow-sm hover:border-purple-400 transition-colors"
               aria-label="Profil"
             >
               <Avatar className="h-full w-full">
@@ -135,10 +147,10 @@ export default function Home() {
         </div>
       </div>
 
-      <div className="px-4 space-y-5 pt-3 max-w-lg mx-auto">
-        {/* ── Hero Promotional Banner Matching Reference Image 2 ── */}
+      <div className="px-4 space-y-5 pt-4 max-w-5xl mx-auto">
+        {/* ── Hero Promotional Banner ── */}
         <section className="relative">
-          <div className="relative w-full aspect-[2.1/1] sm:aspect-[2.5/1] rounded-3xl overflow-hidden shadow-lg shadow-purple-500/10 border border-purple-100">
+          <div className="relative w-full aspect-[2.1/1] sm:aspect-[3/1] rounded-3xl overflow-hidden shadow-lg shadow-purple-500/10 border border-purple-100">
             {settings?.banner ? (
               <img
                 src={settings.banner}
@@ -146,24 +158,25 @@ export default function Home() {
                 className="w-full h-full object-cover"
               />
             ) : (
-              /* Playful anime/cartoon landscape fallback illustration */
-              <div className="w-full h-full bg-gradient-to-br from-sky-400 via-indigo-400 to-purple-500 relative flex flex-col justify-end p-4 text-white">
-                {/* Sun & Clouds */}
-                <div className="absolute top-3 right-6 h-12 w-12 rounded-full bg-amber-300 shadow-[0_0_24px_rgba(252,211,77,0.8)]" />
-                <div className="absolute top-5 right-14 w-20 h-7 bg-white/70 rounded-full blur-[1px]" />
-                <div className="absolute top-2 left-6 w-24 h-8 bg-white/60 rounded-full blur-[1px]" />
-                <div className="absolute bottom-8 right-20 text-3xl opacity-80">🌈</div>
-                <div className="absolute bottom-6 left-6 text-3xl">🐱 ✨</div>
+              <div className="w-full h-full bg-gradient-to-br from-sky-400 via-indigo-400 to-purple-600 relative flex flex-col justify-end p-5 sm:p-7 text-white">
+                {/* Clean Vector Atmospheric Accents */}
+                <Sun className="absolute top-4 right-8 h-12 w-12 text-amber-300 fill-amber-300/90 drop-shadow-[0_0_20px_rgba(252,211,77,0.7)] pointer-events-none" />
+                <Cloud className="absolute top-6 right-20 h-9 w-9 text-white/60 fill-white/40 pointer-events-none" />
+                <Cloud className="absolute top-3 left-6 h-8 w-8 sm:top-4 sm:left-8 sm:h-10 sm:w-10 text-white/40 fill-white/30 pointer-events-none" />
+                <Sparkles className="hidden sm:block absolute bottom-8 right-12 h-7 w-7 text-white/60 pointer-events-none" />
 
-                <div className="relative z-10 max-w-[70%]">
-                  <span className="inline-block px-2.5 py-0.5 rounded-full bg-white/20 backdrop-blur-sm text-[10px] font-black tracking-wider uppercase mb-1">
-                    Featured
+                <div className="relative z-10 max-w-md space-y-1.5">
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-extrabold tracking-wider uppercase text-white/90">
+                    <Sparkles className="h-3.5 w-3.5 text-amber-200" /> Pilihan Utama
                   </span>
-                  <h2 className="text-base sm:text-lg font-black leading-tight drop-shadow-sm line-clamp-1">
-                    Petualangan Seru Yzu视频
-                  </h2>
-                  <p className="text-[11px] text-white/90 font-medium line-clamp-1">
-                    Tonton kartun favorit dan belajar hal baru setiap hari!
+                  <WordRevealTitle
+                    as="h1"
+                    text="Petualangan Seru Yzu视频"
+                    immediate
+                    className="text-lg sm:text-2xl font-black leading-tight drop-shadow-sm"
+                  />
+                  <p className="text-xs sm:text-sm text-white/90 font-medium line-clamp-2">
+                    Tonton kartun favorit dan belajar hal baru setiap hari bersama keluarga!
                   </p>
                 </div>
               </div>
@@ -171,56 +184,61 @@ export default function Home() {
           </div>
         </section>
 
-        {/* ── Horizontal Scrollable Category Pills Matching Reference Image 2 ── */}
+        {/* ── Horizontal Scrollable Category Tabs (Consistent Lucide Icons) ── */}
         <section className="relative">
           <div className="flex gap-2.5 overflow-x-auto pb-1 hide-scrollbar">
-            {CATEGORIES.map((cat) => {
-              const active = activeCategory === cat.id;
+            {CATEGORIES.map(({ id, label, Icon }) => {
+              const active = activeCategory === id;
               return (
                 <button
-                  key={cat.id}
-                  onClick={() => setActiveCategory(cat.id)}
-                  className={`shrink-0 flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-black transition-all shadow-sm ${
+                  key={id}
+                  onClick={() => setActiveCategory(id)}
+                  className={`shrink-0 flex items-center gap-2 px-4 py-2.5 rounded-full text-xs font-extrabold transition-all shadow-sm whitespace-nowrap ${
                     active
                       ? "bg-gradient-to-r from-purple-600 to-violet-600 text-white shadow-purple-500/30 scale-[1.02]"
                       : "bg-white text-slate-600 hover:text-purple-600 border border-purple-100 hover:border-purple-200"
                   }`}
                 >
-                  <span className="text-sm">{cat.emoji}</span>
-                  <span>{cat.label}</span>
+                  <Icon className={`h-3.5 w-3.5 shrink-0 ${active ? "text-white" : "text-purple-500"}`} />
+                  <span>{label}</span>
                 </button>
               );
             })}
           </div>
         </section>
 
-        {/* ── Free Videos Section ("Video Gratis") Matching Reference Image 2 ── */}
-        <section className="space-y-3 pt-1">
+        {/* ── Free Videos Section ("Video Gratis") ── */}
+        <section className="space-y-3.5 pt-1">
           <div className="flex items-center justify-between px-1">
-            <h2 className="text-lg font-black tracking-tight text-slate-900 flex items-center gap-2">
-              <span className="h-6 w-2 rounded-full bg-purple-600 inline-block" />
-              Video Gratis
-            </h2>
-            <Link href="/shop" className="text-xs font-bold text-purple-600 hover:text-purple-700 flex items-center">
+            <div className="flex items-center gap-2.5">
+              <span className="flex h-7 w-7 items-center justify-center rounded-full bg-purple-100 text-purple-600">
+                <Play className="h-3.5 w-3.5 fill-current ml-0.5" />
+              </span>
+              <WordRevealTitle
+                as="h2"
+                text="Video Gratis"
+                className="text-lg sm:text-xl font-black tracking-tight text-slate-900"
+              />
+            </div>
+            <Link href="/shop" className="text-xs font-bold text-purple-600 hover:text-purple-700 flex items-center whitespace-nowrap">
               Lihat Shop <ChevronRight className="h-3.5 w-3.5 ml-0.5" />
             </Link>
           </div>
 
-          {/* Responsive 2-column video card grid on mobile */}
           {isLoading ? (
-            <div className="grid grid-cols-2 gap-3">
-              {Array.from({ length: 4 }).map((_, i) => (
-                <div key={i} className="bg-white rounded-2xl p-2.5 border border-purple-100 animate-pulse space-y-2">
-                  <div className="w-full aspect-[16/10] bg-purple-50 rounded-xl" />
-                  <div className="h-3.5 bg-purple-50 rounded w-3/4" />
-                  <div className="h-3 bg-purple-50 rounded w-1/2" />
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-4">
+              {Array.from({ length: 8 }).map((_, i) => (
+                <div key={i} className="bg-white rounded-2xl p-2.5 border border-purple-100 space-y-2.5">
+                  <Skeleton className="w-full aspect-[16/10] rounded-xl" />
+                  <Skeleton className="h-3.5 w-3/4" />
+                  <Skeleton className="h-3 w-1/2" />
                 </div>
               ))}
             </div>
           ) : videos.length === 0 ? (
             <div className="py-14 text-center bg-white rounded-3xl border border-purple-100/70 p-6 shadow-sm">
-              <div className="h-16 w-16 mx-auto mb-3 rounded-full bg-purple-50 flex items-center justify-center text-3xl">
-                🎬
+              <div className="h-16 w-16 mx-auto mb-3 rounded-full bg-purple-50 flex items-center justify-center">
+                <Film className="h-8 w-8 text-purple-500" />
               </div>
               <h3 className="font-extrabold text-slate-800 text-base">Belum Ada Video Gratis</h3>
               <p className="text-xs text-slate-400 mt-1 max-w-xs mx-auto">
@@ -228,38 +246,35 @@ export default function Home() {
               </p>
             </div>
           ) : (
-            <div className="grid grid-cols-2 gap-3 sm:gap-4">
-              {videos.map((video) => (
-                <div
-                  key={video.id}
-                  className="group bg-white rounded-2xl overflow-hidden border border-purple-100/80 shadow-[0_2px_12px_rgba(139,92,246,0.06)] hover:shadow-md transition-all flex flex-col"
-                >
-                  {/* Thumbnail Container */}
-                  <Link href={`/videos/${video.id}`} className="relative block aspect-[16/10] w-full overflow-hidden bg-slate-100">
-                    {video.thumbnail ? (
-                      <img
-                        src={video.thumbnail}
-                        alt={video.title}
-                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                        loading="lazy"
-                      />
-                    ) : (
-                      <div className="w-full h-full flex items-center justify-center bg-purple-50">
-                        <Play className="h-7 w-7 text-purple-400 fill-purple-400" />
-                      </div>
-                    )}
-                    {/* Duration badge */}
-                    <span className="absolute bottom-2 right-2 px-1.5 py-0.5 rounded-md bg-black/70 backdrop-blur-sm text-[10px] font-bold text-white tracking-tight">
-                      {formatTime(video.duration)}
-                    </span>
-                  </Link>
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-4">
+              {videos.map((video, idx) => (
+                <MotionCard key={video.id} index={idx}>
+                  <div className="group bg-white rounded-2xl overflow-hidden border border-purple-100/80 shadow-[0_2px_12px_rgba(139,92,246,0.06)] hover:shadow-lg hover:shadow-purple-500/12 transition-shadow flex flex-col h-full">
+                    {/* Thumbnail Container */}
+                    <Link href={`/videos/${video.id}`} className="relative block aspect-[16/10] w-full overflow-hidden bg-slate-100">
+                      {video.thumbnail ? (
+                        <img
+                          src={video.thumbnail}
+                          alt={video.title}
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                          loading="lazy"
+                        />
+                      ) : (
+                        <div className="w-full h-full flex items-center justify-center bg-purple-50">
+                          <Play className="h-7 w-7 text-purple-400 fill-purple-400" />
+                        </div>
+                      )}
+                      {/* Duration label */}
+                      <span className="absolute bottom-2 right-2 px-1.5 py-0.5 rounded-md bg-black/75 backdrop-blur-sm text-[10px] font-bold text-white tabular-nums tracking-tight">
+                        {formatTime(video.duration)}
+                      </span>
+                    </Link>
 
-                  {/* Video Meta Info */}
-                  <div className="p-2.5 flex-1 flex flex-col justify-between">
-                    <div>
+                    {/* Video Meta Info */}
+                    <div className="p-2.5 flex-1 flex flex-col justify-between">
                       <div className="flex items-start justify-between gap-1">
-                        <Link href={`/videos/${video.id}`} className="flex-1">
-                          <h3 className="text-xs font-black text-slate-800 line-clamp-2 leading-snug hover:text-purple-600 transition-colors">
+                        <Link href={`/videos/${video.id}`} className="flex-1 min-w-0">
+                          <h3 className="text-xs sm:text-sm font-black text-slate-800 line-clamp-2 leading-snug group-hover:text-purple-600 transition-colors">
                             {video.title}
                           </h3>
                         </Link>
@@ -268,7 +283,7 @@ export default function Home() {
                         <DropdownMenu>
                           <DropdownMenuTrigger asChild>
                             <button
-                              className="h-6 w-6 rounded-full flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-100 shrink-0 -mr-1"
+                              className="h-7 w-7 rounded-full flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-100 shrink-0 -mr-1"
                               aria-label="Menu"
                             >
                               <MoreVertical className="h-3.5 w-3.5" />
@@ -284,15 +299,15 @@ export default function Home() {
                           </DropdownMenuContent>
                         </DropdownMenu>
                       </div>
-                    </div>
 
-                    {/* View count & upload date */}
-                    <div className="flex items-center justify-between text-[10px] font-semibold text-slate-400 mt-2 pt-1 border-t border-slate-50">
-                      <span>{(video.views ?? 0).toLocaleString()} views</span>
-                      <span>{formatDate(video.createdAt)}</span>
+                      {/* View count & upload date */}
+                      <div className="flex items-center justify-between text-[10px] font-semibold text-slate-400 mt-2 pt-1.5 border-t border-slate-50 tabular-nums">
+                        <span>{(video.views ?? 0).toLocaleString()} views</span>
+                        <span>{formatDate(video.createdAt)}</span>
+                      </div>
                     </div>
                   </div>
-                </div>
+                </MotionCard>
               ))}
             </div>
           )}
@@ -304,3 +319,4 @@ export default function Home() {
     </div>
   );
 }
+

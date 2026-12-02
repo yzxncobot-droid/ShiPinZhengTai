@@ -96,3 +96,19 @@ export const qrisRateLimit = rateLimit({
   endpoint: "qris",
   message: "Terlalu banyak permintaan QRIS. Coba lagi sebentar.",
 });
+
+/** Rate limit incoming Telegram webhook requests to mitigate floods/bruteforce. */
+export const telegramWebhookRateLimit = rateLimit({
+  max: 180,
+  windowSeconds: 60,
+  endpoint: "telegram:webhook",
+  message: "Too many webhook requests.",
+});
+
+/** Rate limit Owner Dashboard Telegram integration management calls. */
+export const ownerTelegramRateLimit = rateLimit({
+  max: 30,
+  windowSeconds: 60,
+  endpoint: "telegram:owner",
+  message: "Too many Telegram management requests. Please wait a moment.",
+});

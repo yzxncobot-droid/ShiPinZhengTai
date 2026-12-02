@@ -7,6 +7,7 @@ import { initApiClient } from "@/lib/protected-route";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { MaintenanceGuard } from "@/components/MaintenanceGuard";
 import { RequireAuth } from "@/components/RequireAuth";
+import { SmoothScrollProvider } from "@/components/motion/SmoothScrollProvider";
 import NotFound from "@/pages/not-found";
 import MaintenancePage from "@/pages/maintenance";
 import AdminMaintenancePage from "@/pages/admin/maintenance";
@@ -65,6 +66,7 @@ import AchievementsPage from "@/pages/achievements";
 import AdminGamificationPage from "@/pages/admin/gamification";
 import AdminTelegramSources from "@/pages/admin/telegram-sources";
 import AdminTelegramImport from "@/pages/admin/telegram-import";
+import AdminTelegramIntegration from "@/pages/admin/telegram-integration";
 import AdminAutoUpPage from "@/pages/admin/autoup";
 import TelegramVideosPage from "@/pages/telegram-videos";
 import TelegramVideoDetailPage from "@/pages/telegram-video-detail";
@@ -154,6 +156,7 @@ function AppRouter() {
       <Route path="/admin/gamification" component={AdminGamificationPage} />
       <Route path="/admin/telegram-sources" component={AdminTelegramSources} />
       <Route path="/admin/telegram-import" component={AdminTelegramImport} />
+      <Route path="/admin/telegram-integration" component={AdminTelegramIntegration} />
       <Route path="/admin/autoup" component={AdminAutoUpPage} />
       <Route path="/admin/maintenance" component={AdminMaintenancePage} />
 
@@ -172,6 +175,7 @@ function AppRouter() {
       <Route path="/owner/drops" component={AdminDropsPage} />
       <Route path="/owner/redeem" component={AdminRedeemPage} />
       <Route path="/owner/autoup" component={AdminAutoUpPage} />
+      <Route path="/owner/telegram-integration" component={AdminTelegramIntegration} />
 
       <Route component={NotFound} />
     </Switch>
@@ -185,11 +189,13 @@ function App() {
         <TooltipProvider>
           <WouterRouter base={import.meta.env.BASE_URL.replace(/\/$/, "")}>
             <ErrorBoundary>
-              <MaintenanceGuard>
-                <RequireAuth>
-                  <AppRouter />
-                </RequireAuth>
-              </MaintenanceGuard>
+              <SmoothScrollProvider>
+                <MaintenanceGuard>
+                  <RequireAuth>
+                    <AppRouter />
+                  </RequireAuth>
+                </MaintenanceGuard>
+              </SmoothScrollProvider>
             </ErrorBoundary>
           </WouterRouter>
           <Toaster />

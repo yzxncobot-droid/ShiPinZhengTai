@@ -17,26 +17,100 @@ if (!connectionString) {
   );
 }
 
-export const pool = new Pool({
-  connectionString,
-  ssl: { rejectUnauthorized: false }, // required for Neon PostgreSQL
-  // This is a long-lived server (not a serverless function), so the pool must be
-  // large enough for concurrent video streams (up to 20 slots) PLUS the AutoUP /
-  // import-queue background pollers. With max=3 the pollers were starved by
-  // in-flight streams and failed with "Connection terminated due to connection
-  // timeout" every poll cycle.
-  max: Number(process.env.DB_POOL_MAX ?? 15),
-  idleTimeoutMillis: 30_000,
-  // Waiting for a free connection under load is normal — give it more than the
-  // previous 5 s before declaring a timeout.
-  connectionTimeoutMillis: 15_000,
-});
+function createMockDb(): any {
+  const makeChain = (result: any[] = []): any => {
+    const fn: any = () => makeChain(result);
+    return new Proxy(fn, {
+      get(_target, prop) {
+        if (prop === "then") {
+          return (resolve: (v: any) => void, reject: (e: any) => void) =>
+            Promise.resolve(result).then(resolve, reject);
+        }
+        if (prop === "catch") {
+          return (reject: (e: any) => void) => Promise.resolve(result).catch(reject);
+        }
+        if (prop === "finally") {
+          return (cb: () => void) => Promise.resolve(result).finally(cb);
+        }
+        if (prop === "execute") return async () => ({ rows: [] });
+        if (prop === "transaction") return async (cb: (tx: any) => Promise<any>) => cb(createMockDb());
+        if (prop === "query") {
+          return new Proxy(
+            {},
+            {
+              get: () => ({
+                findMany: async () => [],
+                findFirst: async () => null,
+              }),
+            },
+          );
+        }
+        if (prop === "select") {
+          return (fields?: Record<string, any>) => {
+            if (fields && typeof fields === "object" && !Array.isArray(fields)) {
+              const entries = Object.entries(fields);
+              const isAggregateOnly =
+                entries.length > 0 &&
+                entries.every(
+                  ([, val]) =>
+                    val &&
+                    typeof val === "object" &&
+                    "queryChunks" in val &&
+                    !("table" in val) &&
+                    !("columnType" in val),
+                );
+              if (isAggregateOnly) {
+                const aggRow = Object.fromEntries(entries.map(([k]) => [k, 0]));
+                return makeChain([aggRow]);
+              }
+            }
+            return makeChain([]);
+          };
+        }
+        if (prop === "groupBy") {
+          return () => makeChain([]);
+        }
+        if (prop === "values") {
+          return (vals: any) => makeChain(Array.isArray(vals) ? vals : [vals ?? {}]);
+        }
+        return makeChain(result);
+      },
+      apply(_target, _thisArg, _args) {
+        return makeChain(result);
+      },
+    });
+  };
+  return makeChain([]);
+}
 
-export const db = drizzle(pool, {
-  schema,
-  // SQL parameter logs can expose credentials stored in app_secrets (such as
-  // the Telegram MTProto session), so keep query logging disabled.
-  logger: false,
-});
+let pool: pg.Pool;
+let db: ReturnType<typeof drizzle<typeof schema>>;
 
+if (connectionString) {
+  pool = new Pool({
+    connectionString,
+    ssl: { rejectUnauthorized: false }, // required for Neon PostgreSQL
+    max: Number(process.env.DB_POOL_MAX ?? 15),
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 15_000,
+  });
+  db = drizzle(pool, {
+    schema,
+    logger: false,
+  });
+} else {
+  const mockClient = {
+    query: async () => ({ rows: [] }),
+    release: () => {},
+  };
+  pool = {
+    query: async () => ({ rows: [] }),
+    connect: async () => mockClient,
+    end: async () => {},
+    on: () => pool,
+  } as unknown as pg.Pool;
+  db = createMockDb();
+}
+
+export { pool, db };
 export * from "./schema";

@@ -12,9 +12,9 @@ router.get("/categories", async (_req, res) => {
       .where(isNull(categoriesTable.deletedAt))
       .orderBy(categoriesTable.name);
     const withCount = await Promise.all(cats.map(async (c: any) => {
-      const [{ value }] = await db.select({ value: count() }).from(videosTable)
+      const [countRow] = await db.select({ value: count() }).from(videosTable)
         .where(eq(videosTable.categoryId, c.id));
-      return { ...c, videoCount: Number(value) };
+      return { ...c, videoCount: Number(countRow?.value ?? 0) };
     }));
     res.json(withCount);
   } catch (err) {
@@ -45,8 +45,8 @@ router.patch("/categories/:id", authenticate, requireRole("admin", "owner"), asy
   if (isActive !== undefined) updates.isActive = isActive;
   const [cat] = await db.update(categoriesTable).set(updates).where(eq(categoriesTable.id, id)).returning();
   if (!cat) { res.status(404).json({ error: "Not found" }); return; }
-  const [{ value }] = await db.select({ value: count() }).from(videosTable).where(eq(videosTable.categoryId, id));
-  res.json({ ...cat, videoCount: Number(value) });
+  const [countRow] = await db.select({ value: count() }).from(videosTable).where(eq(videosTable.categoryId, id));
+  res.json({ ...cat, videoCount: Number(countRow?.value ?? 0) });
 });
 
 router.delete("/categories/:id", authenticate, requireRole("admin", "owner"), async (req, res) => {

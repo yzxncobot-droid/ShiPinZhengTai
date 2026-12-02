@@ -7,12 +7,15 @@
  */
 import { useState, useEffect, useCallback } from "react";
 import { Link } from "wouter";
-import { Film, Search, Lock, Clock, HardDrive, Loader2, AlertCircle } from "lucide-react";
+import { Film, Search, Lock, HardDrive, AlertCircle } from "lucide-react";
 import { AppLayout } from "@/components/layout/AppLayout";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { Skeleton } from "@/components/ui/skeleton";
+import { WordRevealTitle } from "@/components/motion/WordRevealTitle";
+import { MotionCard } from "@/components/motion/MotionCard";
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
@@ -57,11 +60,11 @@ export default function TelegramVideosPage() {
       <div className="container mx-auto px-4 py-6 max-w-6xl">
         {/* Header */}
         <div className="mb-4">
-          <h1 className="text-xl font-bold flex items-center gap-2">
-            <Film className="h-5 w-5 text-purple-500" />
-            Telegram Videos
-          </h1>
-          <p className="text-sm text-muted-foreground mt-0.5">
+          <div className="flex items-center gap-2">
+            <Film className="h-5 w-5 text-purple-500 shrink-0" />
+            <WordRevealTitle as="h1" text="Telegram Videos" immediate className="text-xl font-bold" />
+          </div>
+          <p className="text-sm text-muted-foreground mt-0.5 tabular-nums">
             {total} videos from Telegram sources
           </p>
         </div>
@@ -97,13 +100,21 @@ export default function TelegramVideosPage() {
 
         {/* Video Grid */}
         {loading ? (
-          <div className="flex justify-center py-16">
-            <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3">
+            {Array.from({ length: 12 }).map((_, i) => (
+              <Card key={i} className="overflow-hidden">
+                <Skeleton className="aspect-video w-full rounded-none" />
+                <div className="p-2 space-y-2">
+                  <Skeleton className="h-4 w-4/5" />
+                  <Skeleton className="h-3 w-1/2" />
+                </div>
+              </Card>
+            ))}
           </div>
         ) : error ? (
           <div className="text-center py-16">
             <AlertCircle className="h-12 w-12 text-red-500 mx-auto mb-3" />
-            <p className="text-red-500 font-medium mb-1">❌ API/Database Error</p>
+            <p className="text-red-500 font-medium mb-1">API/Database Error</p>
             <p className="text-muted-foreground text-sm">{error}</p>
           </div>
         ) : videos.length === 0 ? (
@@ -114,46 +125,48 @@ export default function TelegramVideosPage() {
         ) : (
           <>
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3">
-              {videos.map((v) => (
-                <Link key={v.id} href={`/telegram-videos/${v.id}`}>
-                  <Card className="overflow-hidden cursor-pointer hover:ring-2 hover:ring-primary/50 transition-all">
-                    {/* Thumbnail placeholder */}
-                    <div className="aspect-video bg-muted flex items-center justify-center relative">
-                      <Film className="h-8 w-8 text-muted-foreground/40" />
-                      {(v.thumbnailUrl || v.hasThumbnail) && (
-                        <img
-                          src={v.thumbnailUrl || tgApi.thumbnailUrl(v.id)}
-                          alt={v.title}
-                          className="absolute inset-0 h-full w-full object-cover"
-                          onError={(event) => { event.currentTarget.style.display = "none"; }}
-                        />
-                      )}
-                      {v.duration && (
-                        <span className="absolute bottom-1 right-1 bg-black/70 text-white text-xs px-1 rounded">
-                          {formatDuration(v.duration)}
-                        </span>
-                      )}
-                      {v.isPremium && (
-                        <Badge variant="default" className="absolute top-1 left-1 gap-0.5 text-xs">
-                          <Lock className="h-2.5 w-2.5" /> Premium
-                        </Badge>
-                      )}
-                    </div>
-                    <div className="p-2">
-                      <p className="text-sm font-medium truncate">{v.title}</p>
-                      <div className="flex items-center gap-2 mt-1 text-xs text-muted-foreground">
-                        {v.sourceName && <span className="truncate">{v.sourceName}</span>}
-                      </div>
-                      <div className="flex items-center gap-2 mt-0.5 text-xs text-muted-foreground">
-                        {v.fileSize != null && (
-                          <span className="flex items-center gap-0.5">
-                            <HardDrive className="h-2.5 w-2.5" />{formatFileSize(v.fileSize)}
+              {videos.map((v, idx) => (
+                <MotionCard key={v.id} index={idx}>
+                  <Link href={`/telegram-videos/${v.id}`}>
+                    <Card className="overflow-hidden cursor-pointer hover:ring-2 hover:ring-primary/50 hover:shadow-md transition-all group">
+                      {/* Thumbnail */}
+                      <div className="aspect-video bg-muted flex items-center justify-center relative overflow-hidden">
+                        <Film className="h-8 w-8 text-muted-foreground/40" />
+                        {(v.thumbnailUrl || v.hasThumbnail) && (
+                          <img
+                            src={v.thumbnailUrl || tgApi.thumbnailUrl(v.id)}
+                            alt={v.title}
+                            className="absolute inset-0 h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                            onError={(event) => { event.currentTarget.style.display = "none"; }}
+                          />
+                        )}
+                        {v.duration && (
+                          <span className="absolute bottom-1 right-1 bg-black/75 text-white text-xs px-1.5 py-0.5 rounded tabular-nums">
+                            {formatDuration(v.duration)}
                           </span>
                         )}
+                        {v.isPremium && (
+                          <Badge variant="default" className="absolute top-1 left-1 gap-0.5 text-xs">
+                            <Lock className="h-2.5 w-2.5" /> Premium
+                          </Badge>
+                        )}
                       </div>
-                    </div>
-                  </Card>
-                </Link>
+                      <div className="p-2">
+                        <p className="text-sm font-medium truncate group-hover:text-purple-600 transition-colors">{v.title}</p>
+                        <div className="flex items-center gap-2 mt-1 text-xs text-muted-foreground">
+                          {v.sourceName && <span className="truncate">{v.sourceName}</span>}
+                        </div>
+                        <div className="flex items-center gap-2 mt-0.5 text-xs text-muted-foreground tabular-nums">
+                          {v.fileSize != null && (
+                            <span className="flex items-center gap-0.5">
+                              <HardDrive className="h-2.5 w-2.5" />{formatFileSize(v.fileSize)}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </Card>
+                  </Link>
+                </MotionCard>
               ))}
             </div>
 

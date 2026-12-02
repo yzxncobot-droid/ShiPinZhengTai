@@ -554,6 +554,36 @@ export async function runBestEffortStartupMigration(): Promise<void> {
       CREATE INDEX IF NOT EXISTS home_feed_comments_user_idx    ON home_feed_comments(user_id);
       CREATE INDEX IF NOT EXISTS home_feed_comments_created_idx ON home_feed_comments(created_at);
     `);
+
+    // ── 10. Telegram webhook integration state & update deduplication ───────
+    await runStep(client, "telegram: webhook integration tables", `
+      CREATE TABLE IF NOT EXISTS telegram_integration_state (
+        id                        text PRIMARY KEY DEFAULT 'default',
+        encrypted_webhook_secret  text,
+        webhook_secret_fingerprint text,
+        seeded_env_secret_hash    text,
+        webhook_url               text,
+        bot_username              text,
+        registered_at             timestamp,
+        last_verified_at          timestamp,
+        last_health_check_at      timestamp,
+        last_error_message        text,
+        last_error_at             timestamp,
+        disconnected              boolean NOT NULL DEFAULT false,
+        updated_by                uuid,
+        created_at                timestamp NOT NULL DEFAULT NOW(),
+        updated_at                timestamp NOT NULL DEFAULT NOW()
+      );
+      CREATE TABLE IF NOT EXISTS telegram_webhook_updates (
+        update_id    bigint PRIMARY KEY,
+        update_type  text NOT NULL,
+        chat_id      text,
+        status       text NOT NULL DEFAULT 'processed',
+        processed_at timestamp NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS telegram_webhook_updates_processed_idx
+        ON telegram_webhook_updates(processed_at);
+    `);
   } finally {
     client.release();
   }

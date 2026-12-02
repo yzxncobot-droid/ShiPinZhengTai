@@ -741,6 +741,11 @@ export default function AdminTelegramSources() {
             <p className="text-sm text-muted-foreground">Bot API + MTProto streaming (auto session, no manual session needed)</p>
           </div>
           <div className="flex items-center gap-2">
+            <Link href="/admin/telegram-integration">
+              <Button variant="outline" size="sm">
+                <Webhook className="h-4 w-4 mr-1" /> Webhook & MTProto
+              </Button>
+            </Link>
             <Link href="/admin/telegram-import">
               <Button variant="outline" size="sm">
                 <ExternalLink className="h-4 w-4 mr-1" /> Import Guide

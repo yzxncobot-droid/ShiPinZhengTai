@@ -1,6 +1,8 @@
 import { useGetFeaturedVideos, useListCategories } from "@workspace/api-client-react";
 import { AppLayout } from "@/components/layout/AppLayout";
 import { VideoCard, VideoCardSkeleton } from "@/components/video/VideoCard";
+import { WordRevealTitle } from "@/components/motion/WordRevealTitle";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Button } from "@/components/ui/button";
 import { Play, Rocket, Star, Music, Gamepad2, Heart, Smile, Cloud, Sparkles, ChevronDown, SlidersHorizontal, Crown } from "lucide-react";
 import { Link } from "wouter";
@@ -58,7 +60,7 @@ export default function ShopPage() {
   const [visibleCount, setVisibleCount] = useState(persistedVisibleCount);
   const [sortKey, setSortKey] = useState<SortKey>(persistedSort);
 
-  const { data: featuredVideos } = useGetFeaturedVideos();
+  const { data: featuredVideos, isLoading: isLoadingFeatured } = useGetFeaturedVideos();
   const { data: categories } = useListCategories();
 
   const sortOption = SORT_OPTIONS.find((s) => s.key === sortKey) ?? SORT_OPTIONS[0];
@@ -120,9 +122,12 @@ export default function ShopPage() {
                 <span className="inline-flex w-max items-center gap-1 bg-gradient-to-r from-amber-400 to-orange-500 text-white text-[10px] font-extrabold px-2.5 py-1 rounded-full shadow-md">
                   <Crown className="h-3 w-3" /> POPULAR
                 </span>
-                <h1 className="text-xl sm:text-2xl md:text-3xl font-extrabold tracking-tight text-white leading-tight drop-shadow-md line-clamp-2">
-                  {heroVideo.title}
-                </h1>
+                <WordRevealTitle
+                  as="h1"
+                  text={heroVideo.title}
+                  immediate
+                  className="text-xl sm:text-2xl md:text-3xl font-extrabold tracking-tight text-white leading-tight drop-shadow-md line-clamp-2"
+                />
                 <p className="text-xs sm:text-sm text-white/90 line-clamp-2 font-medium max-w-xs">
                   {heroVideo.description || "Serunya belajar sambil bermain!"}
                 </p>
@@ -133,7 +138,7 @@ export default function ShopPage() {
                     </Button>
                   </Link>
                   {heroVideo.price ? (
-                    <span className="text-base font-extrabold text-white drop-shadow">
+                    <span className="text-base font-extrabold text-white drop-shadow tabular-nums">
                       {formatRupiah(heroVideo.price)}
                     </span>
                   ) : (
@@ -157,9 +162,30 @@ export default function ShopPage() {
                 </div>
               </Link>
             </div>
+          ) : isLoadingFeatured ? (
+            <div className="relative z-10 flex items-stretch gap-4 p-4 sm:p-6">
+              <div className="flex-1 space-y-3 py-1">
+                <Skeleton className="h-5 w-24 rounded-full bg-white/25" />
+                <Skeleton className="h-7 w-3/4 bg-white/25" />
+                <Skeleton className="h-4 w-1/2 bg-white/20" />
+                <Skeleton className="h-9 w-28 rounded-full bg-white/30" />
+              </div>
+              <Skeleton className="shrink-0 w-28 sm:w-40 md:w-48 aspect-video rounded-2xl bg-white/25 self-center" />
+            </div>
           ) : (
-            <div className="relative z-10 h-32 flex items-center justify-center">
-              <div className="w-10 h-10 rounded-full border-4 border-white border-t-transparent animate-spin" />
+            <div className="relative z-10 p-5 sm:p-7 space-y-2">
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-wider text-white/90">
+                <Crown className="h-3.5 w-3.5 text-amber-300" /> Koleksi Shop
+              </span>
+              <WordRevealTitle
+                as="h1"
+                text="Jelajahi Video Edukasi Terbaik"
+                immediate
+                className="text-xl sm:text-2xl md:text-3xl font-extrabold text-white leading-tight"
+              />
+              <p className="text-xs sm:text-sm text-white/85 max-w-md font-medium">
+                Temukan video pilihan kurasi berkualitas untuk ditonton kapan saja.
+              </p>
             </div>
           )}
 
@@ -182,12 +208,16 @@ export default function ShopPage() {
         <SectionBoundary label="video-grid">
           <section>
             <div className="flex items-center justify-between mb-3 px-1">
-              <h2 className="flex items-center gap-2 text-lg font-extrabold text-slate-800">
+              <div className="flex items-center gap-2">
                 <span className="flex h-7 w-7 items-center justify-center rounded-full bg-purple-100">
                   <Play className="h-4 w-4 text-purple-600 fill-purple-600" />
                 </span>
-                Produk Video
-              </h2>
+                <WordRevealTitle
+                  as="h2"
+                  text="Produk Video"
+                  className="text-lg font-extrabold text-slate-800"
+                />
+              </div>
 
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
@@ -253,8 +283,8 @@ export default function ShopPage() {
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3 sm:gap-4 md:gap-6 px-1">
               {isLoadingVideos
                 ? Array(INITIAL_LIMIT).fill(0).map((_, i) => <VideoCardSkeleton key={i} />)
-                : visibleVideos.map((video) => (
-                    <VideoCard key={video.id} video={video} />
+                : visibleVideos.map((video, idx) => (
+                    <VideoCard key={video.id} video={video} index={idx} />
                   ))}
             </div>
 
