@@ -14,121 +14,172 @@ async function buildAll() {
   const distDir = path.resolve(artifactDir, "dist");
   await rm(distDir, { recursive: true, force: true });
 
-  await esbuild({
-    entryPoints: [
-      path.resolve(artifactDir, "src/index.ts"),
-      path.resolve(artifactDir, "src/migrate.ts"),
-      path.resolve(artifactDir, "src/lambda.ts"),
-    ],
+  const commonExternal = [
+    "*.node",
+    "sharp",
+    "better-sqlite3",
+    "sqlite3",
+    "canvas",
+    "argon2",
+    "fsevents",
+    "re2",
+    "farmhash",
+    "xxhash-addon",
+    "ssh2",
+    "cpu-features",
+    "dtrace-provider",
+    "isolated-vm",
+    "lightningcss",
+    "pg-native",
+    "oracledb",
+    "mongodb-client-encryption",
+    "nodemailer",
+    "handlebars",
+    "knex",
+    "typeorm",
+    "protobufjs",
+    "onnxruntime-node",
+    "@tensorflow/*",
+    "@prisma/client",
+    "@mikro-orm/*",
+    "@grpc/*",
+    "@swc/*",
+    "@aws-sdk/*",
+    "@azure/*",
+    "@opentelemetry/*",
+    "@google-cloud/*",
+    "@google/*",
+    "googleapis",
+    "firebase-admin",
+    "@parcel/watcher",
+    "@sentry/profiling-node",
+    "@tree-sitter/*",
+    "aws-sdk",
+    "classic-level",
+    "dd-trace",
+    "ffi-napi",
+    "grpc",
+    "hiredis",
+    "kerberos",
+    "leveldown",
+    "miniflare",
+    "mysql2",
+    "newrelic",
+    "odbc",
+    "piscina",
+    "realm",
+    "ref-napi",
+    "rocksdb",
+    "sass-embedded",
+    "sequelize",
+    "serialport",
+    "snappy",
+    "tinypool",
+    "usb",
+    "workerd",
+    "wrangler",
+    "zeromq",
+    "zeromq-prebuilt",
+    "playwright",
+    "puppeteer",
+    "puppeteer-core",
+    "electron",
+    // Zod v4 uses circular $constructor initialization that breaks if pre-bundled into
+    // a single esbuild artifact (TypeError: Class2 is not a constructor).
+    "zod",
+    "zod/*",
+  ];
+
+  const serverExternal = [
+    ...commonExternal,
+    "bufferutil",
+    "utf-8-validate",
+    // GramJS (MTProto) — externalized on persistent Node builds to keep index.mjs compact.
+    // Serverless lambda.mjs bundles them directly because Netlify Functions under pnpm do
+    // not hoist workspace sub-package dependencies to the repository root.
+    "telegram",
+    "telegram/sessions/*",
+    "telegram/events",
+    "telegram/tl",
+    "big-integer",
+    "input",
+  ];
+
+  // GramJS's `websocket` dependency unconditionally calls require("bufferutil") and
+  // require("utf-8-validate") at runtime. Bundle their pure-JS `./fallback` modules into
+  // lambda.mjs so Netlify Functions never fail looking for unbundled native addons.
+  const pureJsWsFallbackPlugin = {
+    name: "pure-js-ws-fallback",
+    setup(build) {
+      build.onResolve({ filter: /^(bufferutil|utf-8-validate)$/ }, async (args) => {
+        const resolved = await build.resolve(`${args.path}/fallback`, {
+          resolveDir: args.resolveDir,
+          kind: args.kind,
+        });
+        if (resolved.errors.length === 0) {
+          return { path: resolved.path };
+        }
+        return null;
+      });
+    },
+  };
+
+  const sharedBuildOptions = {
     platform: "node",
     bundle: true,
     format: "esm",
     outdir: distDir,
     outExtension: { ".js": ".mjs" },
     logLevel: "info",
-    // Some packages may not be bundleable, so we externalize them, we can add more here as needed.
-    // Some of the packages below may not be imported or installed, but we're adding them in case they are in the future.
-    // Examples of unbundleable packages:
-    // - uses native modules and loads them dynamically (e.g. sharp)
-    // - use path traversal to read files (e.g. @google-cloud/secret-manager loads sibling .proto files)
-    external: [
-      "*.node",
-      "sharp",
-      "better-sqlite3",
-      "sqlite3",
-      "canvas",
-      "bcrypt",
-      "argon2",
-      "fsevents",
-      "re2",
-      "farmhash",
-      "xxhash-addon",
-      "bufferutil",
-      "utf-8-validate",
-      "ssh2",
-      "cpu-features",
-      "dtrace-provider",
-      "isolated-vm",
-      "lightningcss",
-      "pg-native",
-      "oracledb",
-      "mongodb-client-encryption",
-      "nodemailer",
-      "handlebars",
-      "knex",
-      "typeorm",
-      "protobufjs",
-      "onnxruntime-node",
-      "@tensorflow/*",
-      "@prisma/client",
-      "@mikro-orm/*",
-      "@grpc/*",
-      "@swc/*",
-      "@aws-sdk/*",
-      "@azure/*",
-      "@opentelemetry/*",
-      "@google-cloud/*",
-      "@google/*",
-      "googleapis",
-      "firebase-admin",
-      "@parcel/watcher",
-      "@sentry/profiling-node",
-      "@tree-sitter/*",
-      "aws-sdk",
-      "classic-level",
-      "dd-trace",
-      "ffi-napi",
-      "grpc",
-      "hiredis",
-      "kerberos",
-      "leveldown",
-      "miniflare",
-      "mysql2",
-      "newrelic",
-      "odbc",
-      "piscina",
-      "realm",
-      "ref-napi",
-      "rocksdb",
-      "sass-embedded",
-      "sequelize",
-      "serialport",
-      "snappy",
-      "tinypool",
-      "usb",
-      "workerd",
-      "wrangler",
-      "zeromq",
-      "zeromq-prebuilt",
-      "playwright",
-      "puppeteer",
-      "puppeteer-core",
-      "electron",
-      // GramJS (MTProto) — large library with auto-generated TL schema;
-      // externalized to avoid bundling issues and keep the bundle small.
-      "telegram",
-      "telegram/sessions/*",
-      "telegram/events",
-      "telegram/tl",
-      "big-integer",
-      "input",
-    ],
     sourcemap: "linked",
     plugins: [
       // pino relies on workers to handle logging, instead of externalizing it we use a plugin to handle it
-      esbuildPluginPino({ transports: ["pino-pretty"] })
+      esbuildPluginPino({ transports: ["pino-pretty"] }),
     ],
-    // Make sure packages that are cjs only (e.g. express) but are bundled continue to work in our esm output file
+    // Make sure packages that are cjs only (e.g. express) work in ESM output
+    // AND remain valid if Netlify zip-it-and-ship-it re-bundles lambda.mjs to CJS.
     banner: {
       js: `import { createRequire as __bannerCrReq } from 'node:module';
 import __bannerPath from 'node:path';
 import __bannerUrl from 'node:url';
 
-globalThis.require = __bannerCrReq(import.meta.url);
-globalThis.__filename = __bannerUrl.fileURLToPath(import.meta.url);
-globalThis.__dirname = __bannerPath.dirname(globalThis.__filename);
+const __bannerMetaUrl = typeof import.meta !== 'undefined' ? import.meta.url : undefined;
+if (typeof globalThis.require !== 'function') {
+  globalThis.require = typeof require === 'function'
+    ? require
+    : __bannerCrReq(__bannerMetaUrl || __bannerUrl.pathToFileURL(typeof __filename !== 'undefined' ? __filename : process.cwd() + '/index.mjs').href);
+}
+if (typeof globalThis.__filename === 'undefined') {
+  globalThis.__filename = typeof __filename !== 'undefined'
+    ? __filename
+    : (__bannerMetaUrl ? __bannerUrl.fileURLToPath(__bannerMetaUrl) : process.cwd() + '/index.mjs');
+}
+if (typeof globalThis.__dirname === 'undefined') {
+  globalThis.__dirname = typeof __dirname !== 'undefined'
+    ? __dirname
+    : __bannerPath.dirname(globalThis.__filename);
+}
     `,
     },
+  };
+
+  await esbuild({
+    ...sharedBuildOptions,
+    entryPoints: [
+      path.resolve(artifactDir, "src/index.ts"),
+      path.resolve(artifactDir, "src/migrate.ts"),
+    ],
+    external: serverExternal,
+  });
+
+  await esbuild({
+    ...sharedBuildOptions,
+    plugins: [
+      ...sharedBuildOptions.plugins,
+      pureJsWsFallbackPlugin,
+    ],
+    entryPoints: [path.resolve(artifactDir, "src/lambda.ts")],
+    external: commonExternal,
   });
 }
 

@@ -4,7 +4,10 @@ import * as schema from "./schema";
 
 const { Pool } = pg;
 
-const connectionString = process.env.NEON_DATABASE_URL ?? process.env.DATABASE_URL;
+const connectionString =
+  process.env.NEON_DATABASE_URL ??
+  process.env.NETLIFY_DATABASE_URL ??
+  process.env.DATABASE_URL;
 
 if (!connectionString) {
   // Don't crash at module load — the server needs to start so health checks
@@ -87,11 +90,14 @@ let pool: pg.Pool;
 let db: ReturnType<typeof drizzle<typeof schema>>;
 
 if (connectionString) {
+  const isServerless = Boolean(
+    process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.VERCEL,
+  );
   pool = new Pool({
     connectionString,
     ssl: { rejectUnauthorized: false }, // required for Neon PostgreSQL
-    max: Number(process.env.DB_POOL_MAX ?? 15),
-    idleTimeoutMillis: 30_000,
+    max: Number(process.env.DB_POOL_MAX ?? (isServerless ? 5 : 15)),
+    idleTimeoutMillis: isServerless ? 10_000 : 30_000,
     connectionTimeoutMillis: 15_000,
   });
   db = drizzle(pool, {
