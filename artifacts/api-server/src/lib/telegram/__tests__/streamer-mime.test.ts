@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@workspace/db", () => ({
   db: {},
@@ -9,9 +9,19 @@ vi.mock("../../logger", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
-import { getVideoContentType, parseRange, resolveStreamContentType } from "../streamer";
+import {
+  getVideoContentType,
+  parseRange,
+  resolveEffectiveStreamRange,
+  resolveStreamContentType,
+  SERVERLESS_MAX_RANGE_BYTES,
+} from "../streamer";
 
 describe("HTTP media Content-Type resolution", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   it("preserves valid video and HLS MIME types", () => {
     expect(getVideoContentType("video/mp4")).toBe("video/mp4");
     expect(getVideoContentType("video/mp4; codecs=\"avc1.42E01E, mp4a.40.2\"")).toBe("video/mp4");
@@ -57,5 +67,32 @@ describe("HTTP media Content-Type resolution", () => {
     expect(parseRange("bytes=5000-", 5000)).toBeNull();
     expect(parseRange("bytes=200-100", 5000)).toBeNull();
     expect(parseRange("bytes=0-10,20-30", 5000)).toBeNull();
+  });
+
+  it("caps unbounded GET streams under Netlify serverless while allowing full 200 on persistent containers", () => {
+    const largeSize = 20 * 1024 * 1024;
+    const smallSize = 1024 * 1024;
+
+    vi.stubEnv("NETLIFY", "true");
+    expect(resolveEffectiveStreamRange(undefined, largeSize)).toEqual({
+      ok: true,
+      range: { start: 0, end: SERVERLESS_MAX_RANGE_BYTES - 1 },
+    });
+    expect(resolveEffectiveStreamRange(undefined, smallSize)).toEqual({
+      ok: true,
+      range: null,
+    });
+    expect(resolveEffectiveStreamRange("bytes=0-", largeSize)).toEqual({
+      ok: true,
+      range: { start: 0, end: SERVERLESS_MAX_RANGE_BYTES - 1 },
+    });
+
+    vi.stubEnv("NETLIFY", "");
+    vi.stubEnv("AWS_LAMBDA_FUNCTION_NAME", "");
+    vi.stubEnv("VERCEL", "");
+    expect(resolveEffectiveStreamRange(undefined, largeSize)).toEqual({
+      ok: true,
+      range: null,
+    });
   });
 });

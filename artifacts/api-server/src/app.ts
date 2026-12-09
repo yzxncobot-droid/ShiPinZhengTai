@@ -95,63 +95,72 @@ app.use("/api", (req: Request, res: Response) => {
 // In production, this Express server also serves the Vite-built frontend from
 // artifacts/yzu-video/dist/public. In dev, Vite serves the frontend and proxies
 // /api to this server, so this block is a no-op (the directory doesn't exist).
-const __appDir = nodePath.dirname(fileURLToPath(import.meta.url));
-const frontendDistCandidates = [
-  nodePath.resolve(__appDir, "..", "..", "yzu-video", "dist", "public"),
-  nodePath.resolve(__appDir, "..", "..", "..", "yzu-video", "dist", "public"),
-  nodePath.resolve(process.cwd(), "artifacts", "yzu-video", "dist", "public"),
-];
-const frontendDist = frontendDistCandidates.find((p) => nodeFs.existsSync(p)) ?? frontendDistCandidates[0];
+const isServerless = Boolean(
+  process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.VERCEL,
+);
 
-if (nodeFs.existsSync(nodePath.join(frontendDist, "index.html"))) {
-  app.use(express.static(frontendDist));
-  // SPA fallback: serve index.html for non-/api GET routes (client-side routing)
-  app.use((req: Request, res: Response, next: NextFunction) => {
-    if (req.method !== "GET" || req.path.startsWith("/api")) return next();
-    res.sendFile(nodePath.join(frontendDist, "index.html"), (err) => {
-      if (err) next(err);
-    });
-  });
-} else {
-  const frontendRootCandidates = [
-    nodePath.resolve(__appDir, "..", "..", "yzu-video"),
-    nodePath.resolve(__appDir, "..", "..", "..", "yzu-video"),
-    nodePath.resolve(process.cwd(), "artifacts", "yzu-video"),
+if (!isServerless) {
+  const __appDir =
+    typeof __dirname !== "undefined"
+      ? __dirname
+      : nodePath.dirname(fileURLToPath(import.meta.url));
+  const frontendDistCandidates = [
+    nodePath.resolve(__appDir, "..", "..", "yzu-video", "dist", "public"),
+    nodePath.resolve(__appDir, "..", "..", "..", "yzu-video", "dist", "public"),
+    nodePath.resolve(process.cwd(), "artifacts", "yzu-video", "dist", "public"),
   ];
-  const frontendRoot = frontendRootCandidates.find((p) =>
-    nodeFs.existsSync(nodePath.join(p, "vite.config.ts")),
-  );
-  if (frontendRoot) {
-    const viteEntryCandidates = [
-      nodePath.join(frontendRoot, "node_modules", "vite", "dist", "node", "index.js"),
-      nodePath.resolve(process.cwd(), "node_modules", "vite", "dist", "node", "index.js"),
-    ];
-    const viteEntry = viteEntryCandidates.find((p) => nodeFs.existsSync(p));
-    if (viteEntry) {
-      let vitePromise: Promise<any> | null = null;
-      const getVite = () => {
-        if (!vitePromise) {
-          vitePromise = (async () => {
-            const viteMod = await import(/* @vite-ignore */ pathToFileURL(viteEntry).href);
-            return viteMod.createServer({
-              configFile: nodePath.join(frontendRoot, "vite.config.ts"),
-              root: frontendRoot,
-              server: { middlewareMode: true, hmr: false, ws: false },
-              appType: "spa",
-            });
-          })();
-        }
-        return vitePromise;
-      };
-      app.use(async (req: Request, res: Response, next: NextFunction) => {
-        if (req.path.startsWith("/api")) return next();
-        try {
-          const vite = await getVite();
-          vite.middlewares(req, res, next);
-        } catch (err) {
-          next(err);
-        }
+  const frontendDist = frontendDistCandidates.find((p) => nodeFs.existsSync(p)) ?? frontendDistCandidates[0];
+
+  if (nodeFs.existsSync(nodePath.join(frontendDist, "index.html"))) {
+    app.use(express.static(frontendDist));
+    // SPA fallback: serve index.html for non-/api GET routes (client-side routing)
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      if (req.method !== "GET" || req.path.startsWith("/api")) return next();
+      res.sendFile(nodePath.join(frontendDist, "index.html"), (err) => {
+        if (err) next(err);
       });
+    });
+  } else {
+    const frontendRootCandidates = [
+      nodePath.resolve(__appDir, "..", "..", "yzu-video"),
+      nodePath.resolve(__appDir, "..", "..", "..", "yzu-video"),
+      nodePath.resolve(process.cwd(), "artifacts", "yzu-video"),
+    ];
+    const frontendRoot = frontendRootCandidates.find((p) =>
+      nodeFs.existsSync(nodePath.join(p, "vite.config.ts")),
+    );
+    if (frontendRoot) {
+      const viteEntryCandidates = [
+        nodePath.join(frontendRoot, "node_modules", "vite", "dist", "node", "index.js"),
+        nodePath.resolve(process.cwd(), "node_modules", "vite", "dist", "node", "index.js"),
+      ];
+      const viteEntry = viteEntryCandidates.find((p) => nodeFs.existsSync(p));
+      if (viteEntry) {
+        let vitePromise: Promise<any> | null = null;
+        const getVite = () => {
+          if (!vitePromise) {
+            vitePromise = (async () => {
+              const viteMod = await import(/* @vite-ignore */ pathToFileURL(viteEntry).href);
+              return viteMod.createServer({
+                configFile: nodePath.join(frontendRoot, "vite.config.ts"),
+                root: frontendRoot,
+                server: { middlewareMode: true, hmr: false, ws: false },
+                appType: "spa",
+              });
+            })();
+          }
+          return vitePromise;
+        };
+        app.use(async (req: Request, res: Response, next: NextFunction) => {
+          if (req.path.startsWith("/api")) return next();
+          try {
+            const vite = await getVite();
+            vite.middlewares(req, res, next);
+          } catch (err) {
+            next(err);
+          }
+        });
+      }
     }
   }
 }

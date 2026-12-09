@@ -18,6 +18,7 @@ import { eq, and, sql, inArray, isNotNull } from "drizzle-orm";
 import { logger } from "../logger";
 import { sendMessage, isTelegramConfigured } from "./client";
 import { handleBotCommandUpdate, handleCallbackQueryUpdate } from "./bot-commands";
+import { isServerlessRuntime } from "./stream-diagnostics";
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -350,17 +351,28 @@ export async function processIncomingUpdate(update: any): Promise<{ processed: b
     }
 
     // ── Create import log entry (pending) ─────────────────────────────────────
-    await db.insert(telegramImportLogsTable).values({
+    const serverless = isServerlessRuntime();
+    const insertBase = db.insert(telegramImportLogsTable).values({
       telegramSourceId: sourceId,
       telegramMessageId: metadata.telegramMessageId,
       status: "pending",
       metadata: JSON.stringify({ ...metadata, sourceId }),
     });
+    const createdRows = serverless
+      ? await insertBase.returning()
+      : (await insertBase, []);
+    const createdLog = Array.isArray(createdRows) ? createdRows[0] : undefined;
 
     logger.info(
       { chatId: metadata.effectiveChatId, messageId: metadata.telegramMessageId, sourceId },
       "[TELEGRAM] Import queued",
     );
+
+    // Serverless runtimes (Netlify Functions) do not run the background 5s polling loop,
+    // so process the newly queued entry inline before returning the webhook response.
+    if (serverless && createdLog) {
+      await processQueueItem(createdLog);
+    }
 
     return { processed: true };
   } catch (err) {
@@ -563,44 +575,53 @@ export async function processQueueItem(log: typeof telegramImportLogsTable.$infe
       }
       logger.info({ videoId }, "[TELEGRAM] Video verified → status=completed");
 
-      // ── Enqueue into staged processing queue ─────────────────────────────
-      // Instead of directly calling AutoUP (which can timeout for large videos),
-      // enqueue the video into the staged processing queue. Each stage
-      // (thumbnail, verify, publish) has its own timeout and retry logic,
-      // so a single large video never blocks the queue or errors from
-      // loading too long.
-      import("./video-processing-queue")
-        .then(({ enqueueVideo }) => {
-          const jobId = enqueueVideo({
-            videoId,
-            sourceId: videoMetadata.sourceId,
-            chatId: videoMetadata.effectiveChatId,
-            messageId: videoMetadata.telegramMessageId,
-            fileId: videoMetadata.fileId,
-            thumbnailFileId: videoMetadata.thumbnailFileId,
-            title: videoMetadata.caption || videoMetadata.fileName || `Video ${videoMetadata.telegramMessageId}`,
-            fileSize: videoMetadata.fileSize || null,
-            duration: videoMetadata.duration,
-            mimeType: videoMetadata.mimeType,
-            isPremium: false,
-            price: null,
-            description: null,
-            creatorId: null,
+      // ── Trigger AutoUP / staged processing ─────────────────────────────────
+      if (isServerlessRuntime()) {
+        await import("./autoup")
+          .then(({ processVideoFromWebhook }) =>
+            processVideoFromWebhook(videoMetadata.sourceId, videoId),
+          )
+          .catch((err) => {
+            logger.warn(
+              { err: err instanceof Error ? err.message : String(err), videoId },
+              "[TELEGRAM] Serverless AutoUP webhook trigger failed (non-fatal)",
+            );
           });
-          logger.info({ videoId, jobId }, "[TELEGRAM] Video enqueued for staged processing");
-        })
-        .catch((err) => {
-          logger.warn(
-            { err: err instanceof Error ? err.message : String(err), videoId },
-            "[TELEGRAM] Failed to enqueue staged processing — falling back to AutoUP",
-          );
-          // Fallback: call AutoUP directly if the staged queue fails to load.
-          import("./autoup")
-            .then(({ processVideoFromWebhook }) => {
-              processVideoFromWebhook(videoMetadata.sourceId, videoId).catch(() => {});
-            })
-            .catch(() => {});
-        });
+      } else {
+        // On persistent Node processes, enqueue into the staged background queue
+        // so large thumbnail/FFmpeg jobs never block the queue poller.
+        import("./video-processing-queue")
+          .then(({ enqueueVideo }) => {
+            const jobId = enqueueVideo({
+              videoId,
+              sourceId: videoMetadata.sourceId,
+              chatId: videoMetadata.effectiveChatId,
+              messageId: videoMetadata.telegramMessageId,
+              fileId: videoMetadata.fileId,
+              thumbnailFileId: videoMetadata.thumbnailFileId,
+              title: videoMetadata.caption || videoMetadata.fileName || `Video ${videoMetadata.telegramMessageId}`,
+              fileSize: videoMetadata.fileSize || null,
+              duration: videoMetadata.duration,
+              mimeType: videoMetadata.mimeType,
+              isPremium: false,
+              price: null,
+              description: null,
+              creatorId: null,
+            });
+            logger.info({ videoId, jobId }, "[TELEGRAM] Video enqueued for staged processing");
+          })
+          .catch((err) => {
+            logger.warn(
+              { err: err instanceof Error ? err.message : String(err), videoId },
+              "[TELEGRAM] Failed to enqueue staged processing — falling back to AutoUP",
+            );
+            import("./autoup")
+              .then(({ processVideoFromWebhook }) => {
+                processVideoFromWebhook(videoMetadata.sourceId, videoId).catch(() => {});
+              })
+              .catch(() => {});
+          });
+      }
     } else {
       await db.update(telegramVideosTable).set({
         status: "failed",

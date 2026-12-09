@@ -462,6 +462,30 @@ export function resolveStreamByteRange(
   return parsed;
 }
 
+/**
+ * Resolve either an explicit Range header OR an unbounded full GET request.
+ * On serverless runtimes (Netlify Functions / AWS Lambda), unbounded full GET
+ * requests for files > 4 MiB exceed the 6 MB buffered payload cap; serving an
+ * initial 4 MiB 206 Partial Content slice keeps every response safely below
+ * the limit while signaling `Accept-Ranges: bytes` so browsers fetch the rest.
+ */
+export function resolveEffectiveStreamRange(
+  rangeHeader: string | undefined,
+  fileSize: number,
+): { ok: true; range: { start: number; end: number } | null } | { ok: false } {
+  if (rangeHeader) {
+    const range = resolveStreamByteRange(rangeHeader, fileSize);
+    return range ? { ok: true, range } : { ok: false };
+  }
+  if (isServerlessRuntime() && fileSize > SERVERLESS_MAX_RANGE_BYTES) {
+    return {
+      ok: true,
+      range: { start: 0, end: SERVERLESS_MAX_RANGE_BYTES - 1 },
+    };
+  }
+  return { ok: true, range: null };
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // MAIN ENTRY POINT
 // ═══════════════════════════════════════════════════════════════════════════
@@ -768,19 +792,17 @@ async function streamLargeFileViaLocalBotApi(params: StreamParams): Promise<void
     }
   }
 
-  let range: { start: number; end: number } | null = null;
-  if (rangeHeader) {
-    range = resolveStreamByteRange(rangeHeader, fileSize);
-    if (!range) {
-      if (diag) {
-        diag.streamStatus = 416;
-        diag.errorCategory = "VIDEO_RANGE_INVALID";
-      }
-      res.status(416).setHeader("Content-Range", `bytes */${fileSize}`);
-      res.end();
-      return;
+  const effectiveRange = resolveEffectiveStreamRange(rangeHeader, fileSize);
+  if (!effectiveRange.ok) {
+    if (diag) {
+      diag.streamStatus = 416;
+      diag.errorCategory = "VIDEO_RANGE_INVALID";
     }
+    res.status(416).setHeader("Content-Range", `bytes */${fileSize}`);
+    res.end();
+    return;
   }
+  const range = effectiveRange.range;
 
   const start = range ? range.start : 0;
   const end = range ? range.end : fileSize - 1;
@@ -1197,19 +1219,17 @@ async function streamViaMtProto(params: StreamParams): Promise<void> {
   logger.info({ videoId, fileSize, provider: "mtproto" }, "[TELEGRAM STREAM] MTProto path selected");
 
   // ── Parse Range ──────────────────────────────────────────────────────────
-  let range: { start: number; end: number } | null = null;
-  if (rangeHeader) {
-    range = resolveStreamByteRange(rangeHeader, fileSize);
-    if (!range) {
-      if (diag) {
-        diag.streamStatus = 416;
-        diag.errorCategory = "VIDEO_RANGE_INVALID";
-      }
-      res.status(416).setHeader("Content-Range", `bytes */${fileSize}`);
-      res.end();
-      return;
+  const effectiveRange = resolveEffectiveStreamRange(rangeHeader, fileSize);
+  if (!effectiveRange.ok) {
+    if (diag) {
+      diag.streamStatus = 416;
+      diag.errorCategory = "VIDEO_RANGE_INVALID";
     }
+    res.status(416).setHeader("Content-Range", `bytes */${fileSize}`);
+    res.end();
+    return;
   }
+  const range = effectiveRange.range;
 
   const start = range ? range.start : 0;
   const end = range ? range.end : fileSize - 1;
@@ -1570,19 +1590,17 @@ async function streamLocalFile(
 
   logger.info({ videoId, fileSize, provider: "local-file" }, "[TELEGRAM STREAM] Local file path selected");
 
-  let range: { start: number; end: number } | null = null;
-  if (rangeHeader) {
-    range = resolveStreamByteRange(rangeHeader, fileSize);
-    if (!range) {
-      if (diag) {
-        diag.streamStatus = 416;
-        diag.errorCategory = "VIDEO_RANGE_INVALID";
-      }
-      res.status(416).setHeader("Content-Range", `bytes */${fileSize}`);
-      res.end();
-      return;
+  const effectiveRange = resolveEffectiveStreamRange(rangeHeader, fileSize);
+  if (!effectiveRange.ok) {
+    if (diag) {
+      diag.streamStatus = 416;
+      diag.errorCategory = "VIDEO_RANGE_INVALID";
     }
+    res.status(416).setHeader("Content-Range", `bytes */${fileSize}`);
+    res.end();
+    return;
   }
+  const range = effectiveRange.range;
 
   const start = range ? range.start : 0;
   const end = range ? range.end : fileSize - 1;
@@ -1757,19 +1775,17 @@ async function streamViaBotApiHttp(params: StreamParams, fileInfo: TelegramFileI
   const fileUrl = getFileUrl(fileInfo.filePath);
 
   // ── Parse & validate the browser's Range request ──────────────────────────
-  let range: { start: number; end: number } | null = null;
-  if (rangeHeader) {
-    range = resolveStreamByteRange(rangeHeader, fileSize);
-    if (!range) {
-      if (diag) {
-        diag.streamStatus = 416;
-        diag.errorCategory = "VIDEO_RANGE_INVALID";
-      }
-      res.status(416).setHeader("Content-Range", `bytes */${fileSize}`);
-      res.end();
-      return;
+  const effectiveRange = resolveEffectiveStreamRange(rangeHeader, fileSize);
+  if (!effectiveRange.ok) {
+    if (diag) {
+      diag.streamStatus = 416;
+      diag.errorCategory = "VIDEO_RANGE_INVALID";
     }
+    res.status(416).setHeader("Content-Range", `bytes */${fileSize}`);
+    res.end();
+    return;
   }
+  const range = effectiveRange.range;
 
   const start = range ? range.start : 0;
   const end = range ? range.end : fileSize - 1;

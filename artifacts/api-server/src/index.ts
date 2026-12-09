@@ -171,8 +171,8 @@ async function initDatabase(deps: {
     ensureStorageBuckets,
   } = deps;
 
-  if (!process.env.NEON_DATABASE_URL && !process.env.DATABASE_URL) {
-    logger.warn("[SERVER] No NEON_DATABASE_URL or DATABASE_URL set — running with in-memory DB mock");
+  if (!process.env.NEON_DATABASE_URL && !process.env.NETLIFY_DATABASE_URL && !process.env.DATABASE_URL) {
+    logger.warn("[SERVER] No NEON_DATABASE_URL, NETLIFY_DATABASE_URL, or DATABASE_URL set — running with in-memory DB mock");
     app.set("isReady", true);
     return;
   }
