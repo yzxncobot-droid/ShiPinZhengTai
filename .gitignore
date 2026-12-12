@@ -10,6 +10,9 @@ out-tsc
 
 # dependencies
 node_modules
+# pnpm store: older entries are committed for offline installs, but installs
+# keep adding cache files — don't commit that churn.
+.pnpm-store/
 
 # IDEs and editors
 /.idea
